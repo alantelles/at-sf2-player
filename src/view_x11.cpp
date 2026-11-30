@@ -710,7 +710,7 @@ void X11View::processXEvents() {
     }
 }
 
-X11View::Rect X11View::loadButtonRect()  { return {354.0, 59.0, 112.0, 36.0}; }
+X11View::Rect X11View::loadButtonRect()  { return {354.0, 49.0, 112.0, 32.0}; }
 
 X11View::Rect X11View::prevBankRect()    { return {66.0, 120.0, 22.0, 26.0}; }
 X11View::Rect X11View::bankBoxRect()     { return {90.0, 120.0, 64.0, 26.0}; }
@@ -1559,7 +1559,7 @@ void X11View::draw() {
              0.58, 0.64, 0.72, 1.0, PANGO_ALIGN_RIGHT);
 
     // SoundFont file card
-    drawRoundedRect(m_cr, 20.0, 48.0, 460.0, 58.0, 8.0);
+    drawRoundedRect(m_cr, 20.0, 42.0, 460.0, 66.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
@@ -1575,7 +1575,7 @@ void X11View::draw() {
     } else if (status.loaded) {
         ledR = 0.13; ledG = 0.77; ledB = 0.37;
     }
-    cairo_arc(m_cr, 36.0, 70.0, 4.5, 0.0, 2.0 * 3.14159265358979323846);
+    cairo_arc(m_cr, 36.0, 60.0, 4.5, 0.0, 2.0 * 3.14159265358979323846);
     cairo_set_source_rgb(m_cr, ledR, ledG, ledB);
     cairo_fill(m_cr);
 
@@ -1598,10 +1598,19 @@ void X11View::draw() {
         subLine = "Click \"Load .sf2...\" to choose a SoundFont";
     }
 
-    drawText(m_cr, mainLine.c_str(), 50.0, 56.0, 290.0, "Sans Bold 10.5",
+    const bool hasError = !status.loading && !status.error.empty();
+    drawText(m_cr, mainLine.c_str(), 50.0, 47.0, 294.0, "Sans Bold 10.5",
              0.93, 0.95, 0.98, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_MIDDLE);
-    drawText(m_cr, subLine.c_str(), 50.0, 78.0, 290.0, "Sans 8.5",
-             0.62, 0.68, 0.76, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+    drawText(m_cr, subLine.c_str(), 50.0, 66.0, 294.0, "Sans 8.5",
+             hasError ? 0.94 : 0.62, hasError ? 0.45 : 0.68, hasError ? 0.45 : 0.76, 1.0,
+             PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+
+    if (!status.path.empty()) {
+        const std::string pathLine = hasError ? ("Expected: " + status.path) : status.path;
+        drawText(m_cr, pathLine.c_str(), 32.0, 87.0, 436.0, "Sans 8",
+                 hasError ? 0.82 : 0.56, hasError ? 0.86 : 0.62, hasError ? 0.92 : 0.71, 1.0,
+                 PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_MIDDLE);
+    }
 
     // Load button
     const Rect btn = loadButtonRect();
@@ -1610,7 +1619,7 @@ void X11View::draw() {
     else if (m_hoverButton) cairo_set_source_rgb(m_cr, 0.294, 0.561, 0.980);
     else cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
     cairo_fill(m_cr);
-    drawText(m_cr, "Load .sf2...", btn.x, btn.y + 9.0, btn.w, "Sans Bold 10",
+    drawText(m_cr, "Load .sf2...", btn.x, btn.y + 7.5, btn.w, "Sans Bold 10",
              1.0, 1.0, 1.0, 1.0, PANGO_ALIGN_CENTER);
 
     // Bank, Patch & Search card
