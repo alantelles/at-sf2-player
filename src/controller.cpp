@@ -118,6 +118,7 @@ tresult PLUGIN_API Controller::setComponentState(IBStream* state) {
             m_status.loading = !data.sf2Path.empty();
             m_status.presets.clear();
             m_status.error.clear();
+            m_status.warning.clear();
         }
     }
     notifyView();
@@ -584,6 +585,9 @@ tresult PLUGIN_API Controller::notify(IMessage* message) {
     if (attrs->getBinary(kAttrError, raw, size) == kResultOk && raw && size > 0) {
         next.error.assign(static_cast<const char*>(raw), size);
     }
+    if (attrs->getBinary(kAttrWarning, raw, size) == kResultOk && raw && size > 0) {
+        next.warning.assign(static_cast<const char*>(raw), size);
+    }
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -622,6 +626,7 @@ void Controller::requestLoadSf2(const std::string& path) {
         m_status.selectedPresetIndex = 0;
         m_status.presets.clear();
         m_status.error.clear();
+        m_status.warning.clear();
     }
     notifyView();
 
@@ -650,6 +655,7 @@ void Controller::requestSelectPreset(int presetIndex) {
         if (presetIndex < static_cast<int>(m_status.presets.size())) {
             m_status.firstPresetName = m_status.presets[static_cast<size_t>(presetIndex)].name;
         }
+        m_status.warning.clear();
     }
     notifyView();
 

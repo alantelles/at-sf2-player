@@ -110,6 +110,7 @@ private:
     std::mutex m_stateMutex;
     std::string m_sf2Path;
     int32_t m_selectedPresetIndex = 0;
+    ExpectedPresetInfo m_expectedPreset;
 };
 
 } // namespace SuperSimpleSF2

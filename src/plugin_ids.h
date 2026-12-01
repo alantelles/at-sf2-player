@@ -71,6 +71,7 @@ constexpr const char* kAttrPresetIndex = "presetIndex";
 constexpr const char* kAttrFirstPreset = "firstPreset";
 constexpr const char* kAttrPresetBlob = "presetBlob";
 constexpr const char* kAttrError = "error";
+constexpr const char* kAttrWarning = "warning";
 
 // Versioned binary state header
 constexpr uint32_t kStateMagic = 0x53534632; // "SSF2"
@@ -78,7 +79,8 @@ constexpr uint32_t kStateVersion1 = 1;
 constexpr uint32_t kStateVersion2 = 2;
 constexpr uint32_t kStateVersion3 = 3;
 constexpr uint32_t kStateVersion4 = 4;
-constexpr uint32_t kStateVersion = 5;
+constexpr uint32_t kStateVersion5 = 5;
+constexpr uint32_t kStateVersion = 6;
 
 struct PresetEntry {
     int32_t index = 0;
@@ -86,6 +88,40 @@ struct PresetEntry {
     int32_t program = 0;
     std::string name;
 };
+
+struct ExpectedPresetInfo {
+    bool active = false;
+    int32_t index = 0;
+    int32_t bank = -1;
+    int32_t program = -1;
+    std::string name;
+    int32_t sf2PresetCount = -1;
+    uint64_t sf2PresetHash = 0;
+};
+
+inline uint64_t computePresetListHash(const std::vector<PresetEntry>& presets) {
+    if (presets.empty()) return 0;
+    uint64_t h = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+    auto mixBytes = [&h](const void* data, size_t len) {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= bytes[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    const uint64_t count = static_cast<uint64_t>(presets.size());
+    mixBytes(&count, sizeof(count));
+    for (const auto& p : presets) {
+        mixBytes(&p.bank, sizeof(p.bank));
+        mixBytes(&p.program, sizeof(p.program));
+        const uint32_t nameLen = static_cast<uint32_t>(p.name.size());
+        mixBytes(&nameLen, sizeof(nameLen));
+        if (nameLen > 0) {
+            mixBytes(p.name.data(), nameLen);
+        }
+    }
+    return (h == 0) ? 1ULL : h;
+}
 
 struct AdsrSettings {
     bool enabled = true;
@@ -220,12 +256,18 @@ struct PluginStateData {
     PortamentoSettings portamento;
     VelocityCurve velocityCurve;
     std::string sf2Path;
+    int32_t selectedPresetBank = -1;
+    int32_t selectedPresetProgram = -1;
+    std::string selectedPresetName;
+    int32_t sf2PresetCount = -1;
+    uint64_t sf2PresetHash = 0;
 
     bool writeToStream(Steinberg::IBStream* stream) const {
         if (!stream) return false;
         const uint32_t magic = kStateMagic;
         const uint32_t version = kStateVersion;
         const uint32_t pathLen = static_cast<uint32_t>(sf2Path.size());
+        const uint32_t presetNameLen = static_cast<uint32_t>(selectedPresetName.size());
         const uint8_t adsrFlag = adsr.enabled ? 1 : 0;
         const uint8_t portaFlag = portamento.enabled ? 1 : 0;
         const uint8_t legatoFlag = portamento.legato ? 1 : 0;
@@ -253,6 +295,14 @@ struct PluginStateData {
         if (!writeStreamBytes(stream, &velocityCurve.p1y, sizeof(velocityCurve.p1y))) return false;
         if (!writeStreamBytes(stream, &velocityCurve.p2x, sizeof(velocityCurve.p2x))) return false;
         if (!writeStreamBytes(stream, &velocityCurve.p2y, sizeof(velocityCurve.p2y))) return false;
+        if (!writeStreamBytes(stream, &selectedPresetBank, sizeof(selectedPresetBank))) return false;
+        if (!writeStreamBytes(stream, &selectedPresetProgram, sizeof(selectedPresetProgram))) return false;
+        if (!writeStreamBytes(stream, &presetNameLen, sizeof(presetNameLen))) return false;
+        if (presetNameLen > 0) {
+            if (!writeStreamBytes(stream, selectedPresetName.data(), static_cast<int32_t>(presetNameLen))) return false;
+        }
+        if (!writeStreamBytes(stream, &sf2PresetCount, sizeof(sf2PresetCount))) return false;
+        if (!writeStreamBytes(stream, &sf2PresetHash, sizeof(sf2PresetHash))) return false;
         return true;
     }
 
@@ -264,7 +314,7 @@ struct PluginStateData {
         if (!readStreamBytes(stream, &version, sizeof(version))) return false;
         if (version != kStateVersion1 && version != kStateVersion2 &&
             version != kStateVersion3 && version != kStateVersion4 &&
-            version != kStateVersion) return false;
+            version != kStateVersion5 && version != kStateVersion) return false;
 
         double vol = kDefaultVolumeNorm;
         if (!readStreamBytes(stream, &vol, sizeof(vol))) return false;
@@ -330,7 +380,7 @@ struct PluginStateData {
             portamento.glideNorm = std::clamp(glide, 0.0, 1.0);
         }
 
-        if (version >= kStateVersion) {
+        if (version >= kStateVersion5) {
             double x1 = kDefaultVelP1X, y1 = kDefaultVelP1Y;
             double x2 = kDefaultVelP2X, y2 = kDefaultVelP2Y;
             if (!readStreamBytes(stream, &x1, sizeof(x1))) return false;
@@ -341,6 +391,31 @@ struct PluginStateData {
             velocityCurve.p1y = std::clamp(y1, 0.0, 1.0);
             velocityCurve.p2x = std::clamp(x2, 0.0, 1.0);
             velocityCurve.p2y = std::clamp(y2, 0.0, 1.0);
+        }
+
+        if (version >= kStateVersion) {
+            int32_t bank = -1;
+            int32_t program = -1;
+            uint32_t nameLen = 0;
+            if (!readStreamBytes(stream, &bank, sizeof(bank))) return false;
+            if (!readStreamBytes(stream, &program, sizeof(program))) return false;
+            if (!readStreamBytes(stream, &nameLen, sizeof(nameLen))) return false;
+            if (nameLen > 4096) return false;
+            std::string name;
+            if (nameLen > 0) {
+                name.resize(nameLen);
+                if (!readStreamBytes(stream, &name[0], static_cast<int32_t>(nameLen))) return false;
+            }
+            int32_t presetCount = -1;
+            uint64_t presetHash = 0;
+            if (!readStreamBytes(stream, &presetCount, sizeof(presetCount))) return false;
+            if (!readStreamBytes(stream, &presetHash, sizeof(presetHash))) return false;
+
+            selectedPresetBank = bank;
+            selectedPresetProgram = program;
+            selectedPresetName = std::move(name);
+            sf2PresetCount = presetCount;
+            sf2PresetHash = presetHash;
         }
 
         return true;

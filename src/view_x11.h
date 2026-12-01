@@ -113,6 +113,7 @@ private:
     static const std::array<SliderSpec, 9>& sliders();
 
     static Rect loadButtonRect();
+    static Rect pathLineRect();
     static Rect prevBankRect();
     static Rect bankBoxRect();
     static Rect nextBankRect();
@@ -147,6 +148,7 @@ private:
     int m_lastMouseY = 0;
 
     bool m_hoverButton = false;
+    bool m_hoverPath = false;
     bool m_pressedButton = false;
     bool m_hoverPrevBank = false;
     bool m_hoverNextBank = false;

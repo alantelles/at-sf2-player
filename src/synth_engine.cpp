@@ -4,6 +4,7 @@
 #include "tsf.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace SuperSimpleSF2 {
@@ -12,6 +13,19 @@ namespace {
 constexpr int kMaxSynthVoices = 256;
 constexpr int kNumMidiChannels = 16;
 constexpr float kMinReleaseFloorSec = 0.040f; // 40 ms anti-click release floor (~8 ms for -20 dB in SF2 100 dB curve)
+
+std::string formatMissingPatchWarning(const ExpectedPresetInfo& expected) {
+    if (expected.bank >= 0 && expected.program >= 0 && !expected.name.empty()) {
+        char buf[256] = {};
+        std::snprintf(buf, sizeof(buf), "Prev patch missing: %03d:%03d %s",
+                      expected.bank, expected.program, expected.name.c_str());
+        return buf;
+    }
+    if (!expected.name.empty()) {
+        return "Prev patch missing: " + expected.name;
+    }
+    return "Prev patch missing: Preset #" + std::to_string(expected.index);
+}
 } // namespace
 
 SynthEngine::SynthEngine() {
@@ -101,6 +115,7 @@ void SynthEngine::setSelectedPreset(int presetIndex) {
             if (m_status.selectedPresetIndex < static_cast<int>(m_status.presets.size())) {
                 m_status.firstPresetName = m_status.presets[static_cast<size_t>(m_status.selectedPresetIndex)].name;
             }
+            m_status.warning.clear();
         }
         updatedStatus = m_status;
         cb = m_statusCallback;
@@ -111,26 +126,30 @@ void SynthEngine::setSelectedPreset(int presetIndex) {
     }
 }
 
-void SynthEngine::requestLoadAsync(const std::string& path, int initialPresetIndex) {
+void SynthEngine::requestLoadAsync(const std::string& path, int initialPresetIndex,
+                                   const ExpectedPresetInfo& expected) {
     {
         std::lock_guard<std::mutex> statusLock(m_statusMutex);
         m_status.loading = true;
         m_status.path = path;
         m_status.selectedPresetIndex = std::max(0, initialPresetIndex);
         m_status.error.clear();
+        m_status.warning.clear();
     }
     {
         std::lock_guard<std::mutex> qLock(m_queueMutex);
         m_pendingPath = path;
         m_pendingPresetIndex = std::max(0, initialPresetIndex);
+        m_pendingExpected = expected;
         m_hasPendingLoad = true;
     }
     m_queueCv.notify_one();
 }
 
-bool SynthEngine::loadSync(const std::string& path, int initialPresetIndex) {
+bool SynthEngine::loadSync(const std::string& path, int initialPresetIndex,
+                           const ExpectedPresetInfo& expected) {
     Sf2Status nextStatus;
-    const bool ok = loadInternal(path, initialPresetIndex, nextStatus);
+    const bool ok = loadInternal(path, initialPresetIndex, expected, nextStatus);
     StatusCallback cb;
     {
         std::lock_guard<std::mutex> lock(m_statusMutex);
@@ -147,17 +166,19 @@ void SynthEngine::loaderThreadMain() {
     while (true) {
         std::string pathToLoad;
         int presetToSelect = 0;
+        ExpectedPresetInfo expected;
         {
             std::unique_lock<std::mutex> lock(m_queueMutex);
             m_queueCv.wait(lock, [this]() { return m_hasPendingLoad || m_stopLoader; });
             if (m_stopLoader) break;
             pathToLoad = std::move(m_pendingPath);
             presetToSelect = m_pendingPresetIndex;
+            expected = std::move(m_pendingExpected);
             m_hasPendingLoad = false;
         }
 
         Sf2Status nextStatus;
-        loadInternal(pathToLoad, presetToSelect, nextStatus);
+        loadInternal(pathToLoad, presetToSelect, expected, nextStatus);
 
         bool hasNewer = false;
         {
@@ -258,7 +279,8 @@ void SynthEngine::configureChannels(tsf* synth, int sampleRate, int presetIndex,
     }
 }
 
-bool SynthEngine::loadInternal(const std::string& path, int initialPresetIndex, Sf2Status& outStatus) {
+bool SynthEngine::loadInternal(const std::string& path, int initialPresetIndex,
+                               const ExpectedPresetInfo& expected, Sf2Status& outStatus) {
     outStatus.path = path;
     outStatus.loading = false;
 
@@ -288,7 +310,6 @@ bool SynthEngine::loadInternal(const std::string& path, int initialPresetIndex, 
     captureOriginalEnvelopes(newSynth, origEnvs);
 
     const int presetCount = tsf_get_presetcount(newSynth);
-    const int selectedIdx = (presetCount > 0) ? std::clamp(initialPresetIndex, 0, presetCount - 1) : 0;
 
     std::vector<PresetEntry> presets;
     presets.reserve(static_cast<size_t>(presetCount));
@@ -300,6 +321,36 @@ bool SynthEngine::loadInternal(const std::string& path, int initialPresetIndex, 
         const char* pname = tsf_get_presetname(newSynth, i);
         entry.name = pname ? pname : ("Preset " + std::to_string(i));
         presets.push_back(std::move(entry));
+    }
+
+    const uint64_t newHash = computePresetListHash(presets);
+    int selectedIdx = (presetCount > 0) ? std::clamp(initialPresetIndex, 0, presetCount - 1) : 0;
+    std::string warningMsg;
+
+    if (expected.active) {
+        if (expected.sf2PresetHash != 0 && newHash == expected.sf2PresetHash &&
+            presetCount == expected.sf2PresetCount) {
+            selectedIdx = (presetCount > 0) ? std::clamp(expected.index, 0, presetCount - 1) : 0;
+        } else if (!expected.name.empty() && expected.bank >= 0 && expected.program >= 0) {
+            bool matched = false;
+            for (const auto& entry : presets) {
+                if (entry.bank == expected.bank && entry.program == expected.program &&
+                    entry.name == expected.name) {
+                    selectedIdx = entry.index;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                selectedIdx = 0;
+                warningMsg = formatMissingPatchWarning(expected);
+            }
+        } else if (expected.sf2PresetHash == 0 && expected.index >= 0 && expected.index < presetCount) {
+            selectedIdx = expected.index;
+        } else {
+            selectedIdx = 0;
+            warningMsg = formatMissingPatchWarning(expected);
+        }
     }
 
     tsf* oldSynth = nullptr;
@@ -319,11 +370,13 @@ bool SynthEngine::loadInternal(const std::string& path, int initialPresetIndex, 
     outStatus.loaded = true;
     outStatus.presetCount = presetCount;
     outStatus.selectedPresetIndex = selectedIdx;
+    outStatus.presetHash = newHash;
     outStatus.presets = std::move(presets);
     if (!outStatus.presets.empty()) {
         outStatus.firstPresetName = outStatus.presets[static_cast<size_t>(selectedIdx)].name;
     }
     outStatus.error.clear();
+    outStatus.warning = std::move(warningMsg);
     return true;
 }
 

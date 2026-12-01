@@ -322,7 +322,19 @@ public:
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_presets = deserializePresetList(raw, size);
                 }
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_error.clear();
+                    m_warning.clear();
+                    if (attrs->getBinary(kAttrError, raw, size) == kResultOk && raw && size > 0) {
+                        m_error.assign(static_cast<const char*>(raw), size);
+                    }
+                    if (attrs->getBinary(kAttrWarning, raw, size) == kResultOk && raw && size > 0) {
+                        m_warning.assign(static_cast<const char*>(raw), size);
+                    }
+                }
             }
+            m_statusUpdates.fetch_add(1);
             if (loaded != 0) {
                 m_presetCount.store(static_cast<int>(presets));
                 m_selectedPreset.store(static_cast<int>(presetIdx));
@@ -337,14 +349,27 @@ public:
         return m_presets;
     }
 
+    std::string lastError() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_error;
+    }
+
+    std::string lastWarning() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_warning;
+    }
+
     std::atomic<bool> m_loaded{false};
     std::atomic<int> m_presetCount{0};
     std::atomic<int> m_selectedPreset{0};
+    std::atomic<int> m_statusUpdates{0};
 
 private:
     IConnectionPoint* m_target = nullptr;
     mutable std::mutex m_mutex;
     std::vector<PresetEntry> m_presets;
+    std::string m_error;
+    std::string m_warning;
 };
 
 float computeRms(const std::vector<float>& buf) {
@@ -627,6 +652,109 @@ int main() {
     assert(relay2->m_loaded.load());
     assert(relay2->m_selectedPreset.load() == 19);
     std::cout << "[PASS] State save/restore (preset=19, modWheel, tuning, portamento, ADSR) verified\n";
+
+    // Verify missing SF2 relocation restores previous preset when same SF2, and warns when not found
+    {
+        stream->rewind();
+        PluginStateData missingState;
+        assert(missingState.readFromStream(stream));
+        assert(missingState.selectedPresetIndex == 19);
+        assert(!missingState.selectedPresetName.empty());
+        assert(missingState.sf2PresetHash != 0);
+        missingState.sf2Path = "/nonexistent/path/TimGM6mb.sf2";
+
+        auto* missingStream = new MemoryStream();
+        assert(missingState.writeToStream(missingStream));
+        missingStream->rewind();
+
+        IComponent* comp3 = nullptr;
+        assert(factory->createInstance(procUid, IComponent::iid, reinterpret_cast<void**>(&comp3)) == kResultOk);
+        assert(comp3->initialize(hostApp) == kResultOk);
+        IConnectionPoint* procConn3 = nullptr;
+        assert(comp3->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&procConn3)) == kResultOk);
+
+        IEditController* ctrl3 = nullptr;
+        assert(factory->createInstance(ctrlUid, IEditController::iid, reinterpret_cast<void**>(&ctrl3)) == kResultOk);
+        assert(ctrl3->initialize(hostApp) == kResultOk);
+        IConnectionPoint* ctrlConn3 = nullptr;
+        assert(ctrl3->queryInterface(IConnectionPoint::iid, reinterpret_cast<void**>(&ctrlConn3)) == kResultOk);
+        auto* relay3 = new ConnectionRelay(ctrlConn3);
+        assert(procConn3->connect(relay3) == kResultOk);
+        assert(ctrlConn3->connect(procConn3) == kResultOk);
+
+        const int beforeSetState = relay3->m_statusUpdates.load();
+        assert(comp3->setState(missingStream) == kResultOk);
+        for (int i = 0; i < 200 && relay3->m_statusUpdates.load() == beforeSetState; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(!relay3->m_loaded.load());
+        assert(!relay3->lastError().empty());
+
+        // Now relocate to the valid SF2: should restore preset 19 with no warning
+        const int prevUpdates = relay3->m_statusUpdates.load();
+        auto* loadMsg = new MockMessage();
+        loadMsg->setMessageID(kMsgLoadSf2);
+        const std::string validSf2 = "/usr/share/sounds/sf2/TimGM6mb.sf2";
+        loadMsg->getAttributes()->setBinary(kAttrPath, validSf2.data(), static_cast<uint32>(validSf2.size()));
+        assert(procConn3->notify(loadMsg) == kResultOk);
+        loadMsg->release();
+
+        for (int i = 0; i < 200 && relay3->m_statusUpdates.load() == prevUpdates; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(relay3->m_loaded.load());
+        assert(relay3->m_selectedPreset.load() == 19);
+        assert(relay3->lastWarning().empty());
+
+        // Test unresolvable previous patch -> falls back to 0 and emits warning with bank, patch, name
+        PluginStateData mismatchState = missingState;
+        mismatchState.selectedPresetIndex = 5;
+        mismatchState.selectedPresetBank = 99;
+        mismatchState.selectedPresetProgram = 99;
+        mismatchState.selectedPresetName = "MissingSynth";
+        mismatchState.sf2PresetHash = 12345ULL;
+        auto* mismatchStream = new MemoryStream();
+        assert(mismatchState.writeToStream(mismatchStream));
+        mismatchStream->rewind();
+
+        relay3->m_loaded.store(false);
+        const int beforeMissing = relay3->m_statusUpdates.load();
+        assert(comp3->setState(mismatchStream) == kResultOk);
+        for (int i = 0; i < 200 && relay3->m_statusUpdates.load() == beforeMissing; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(!relay3->m_loaded.load());
+
+        const int beforeReloc = relay3->m_statusUpdates.load();
+        auto* loadMsg2 = new MockMessage();
+        loadMsg2->setMessageID(kMsgLoadSf2);
+        loadMsg2->getAttributes()->setBinary(kAttrPath, validSf2.data(), static_cast<uint32>(validSf2.size()));
+        assert(procConn3->notify(loadMsg2) == kResultOk);
+        loadMsg2->release();
+
+        for (int i = 0; i < 200 && relay3->m_statusUpdates.load() == beforeReloc; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(relay3->m_loaded.load());
+        assert(relay3->m_selectedPreset.load() == 0);
+        const std::string warn = relay3->lastWarning();
+        assert(!warn.empty());
+        assert(warn.find("099:099") != std::string::npos);
+        assert(warn.find("MissingSynth") != std::string::npos);
+        std::cout << "[PASS] Missing SF2 relocation & patch-mismatch warning verified (" << warn << ")\n";
+
+        mismatchStream->release();
+        missingStream->release();
+        procConn3->disconnect(relay3);
+        ctrlConn3->disconnect(procConn3);
+        relay3->release();
+        procConn3->release();
+        ctrlConn3->release();
+        ctrl3->terminate();
+        ctrl3->release();
+        comp3->terminate();
+        comp3->release();
+    }
 
     // Cleanup
     stream->release();

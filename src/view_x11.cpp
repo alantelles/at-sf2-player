@@ -683,6 +683,7 @@ void X11View::processXEvents() {
                 break;
             case LeaveNotify:
                 m_hoverButton = false;
+                m_hoverPath = false;
                 m_hoverPrevBank = false;
                 m_hoverNextBank = false;
                 m_hoverBankBox = false;
@@ -711,6 +712,7 @@ void X11View::processXEvents() {
 }
 
 X11View::Rect X11View::loadButtonRect()  { return {354.0, 49.0, 112.0, 32.0}; }
+X11View::Rect X11View::pathLineRect()    { return {26.0, 84.0, 448.0, 22.0}; }
 
 X11View::Rect X11View::prevBankRect()    { return {66.0, 120.0, 22.0, 26.0}; }
 X11View::Rect X11View::bankBoxRect()     { return {90.0, 120.0, 64.0, 26.0}; }
@@ -1299,6 +1301,7 @@ void X11View::handleMotion(int x, int y) {
 
     const bool menuOpen = (m_dropdownMode != DropdownMode::Closed);
     const bool hoverBtn = !menuOpen && loadButtonRect().contains(x, y);
+    const bool hoverPath = !menuOpen && pathLineRect().contains(x, y);
     const bool hoverPB = !menuOpen && prevBankRect().contains(x, y);
     const bool hoverNB = !menuOpen && nextBankRect().contains(x, y);
     const bool hoverBB = bankBoxRect().contains(x, y);
@@ -1346,7 +1349,7 @@ void X11View::handleMotion(int x, int y) {
         }
     }
 
-    if (hoverBtn != m_hoverButton || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
+    if (hoverBtn != m_hoverButton || hoverPath != m_hoverPath || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
         hoverBB != m_hoverBankBox || hoverPP != m_hoverPrevPatch || hoverNP != m_hoverNextPatch ||
         hoverPaB != m_hoverPatchBox || hoverSrch != m_hoverSearchBox || hoverClr != m_hoverSearchClear ||
         hoverRstTune != m_hoverResetTune || hoverPortaTog != m_hoverPortaToggle ||
@@ -1356,6 +1359,7 @@ void X11View::handleMotion(int x, int y) {
         nextSliderHover != m_hoverSliderIdx || nextPopupRow != m_hoverPopupRow ||
         nextHoverScroll != m_hoverScrollbar) {
         m_hoverButton = hoverBtn;
+        m_hoverPath = hoverPath;
         m_hoverPrevBank = hoverPB;
         m_hoverNextBank = hoverNB;
         m_hoverBankBox = hoverBB;
@@ -1566,11 +1570,14 @@ void X11View::draw() {
     cairo_set_line_width(m_cr, 1.0);
     cairo_stroke(m_cr);
 
+    const bool hasError = !status.loading && !status.error.empty();
+    const bool hasWarning = !status.loading && status.loaded && !status.warning.empty();
+
     // Status LED
     double ledR = 0.45, ledG = 0.50, ledB = 0.58;
-    if (status.loading) {
+    if (status.loading || hasWarning) {
         ledR = 0.96; ledG = 0.62; ledB = 0.04;
-    } else if (!status.error.empty()) {
+    } else if (hasError) {
         ledR = 0.94; ledG = 0.27; ledB = 0.27;
     } else if (status.loaded) {
         ledR = 0.13; ledG = 0.77; ledB = 0.37;
@@ -1585,8 +1592,10 @@ void X11View::draw() {
     std::string subLine;
     if (status.loading) {
         subLine = "Loading SoundFont...";
-    } else if (!status.error.empty()) {
+    } else if (hasError) {
         subLine = status.error;
+    } else if (hasWarning) {
+        subLine = status.warning;
     } else if (status.loaded) {
         const auto banks = collectBanks(status);
         char buf[128] = {};
@@ -1598,11 +1607,17 @@ void X11View::draw() {
         subLine = "Click \"Load .sf2...\" to choose a SoundFont";
     }
 
-    const bool hasError = !status.loading && !status.error.empty();
+    double subR = 0.62, subG = 0.68, subB = 0.76;
+    if (hasError) {
+        subR = 0.94; subG = 0.45; subB = 0.45;
+    } else if (hasWarning) {
+        subR = 0.96; subG = 0.72; subB = 0.25;
+    }
+
     drawText(m_cr, mainLine.c_str(), 50.0, 47.0, 294.0, "Sans Bold 10.5",
              0.93, 0.95, 0.98, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_MIDDLE);
     drawText(m_cr, subLine.c_str(), 50.0, 66.0, 294.0, "Sans 8.5",
-             hasError ? 0.94 : 0.62, hasError ? 0.45 : 0.68, hasError ? 0.45 : 0.76, 1.0,
+             subR, subG, subB, 1.0,
              PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
 
     if (!status.path.empty()) {
@@ -1849,6 +1864,51 @@ void X11View::draw() {
 
     if (m_dropdownMode != DropdownMode::Closed && hasPresets) {
         drawDropdown(status);
+    }
+
+    // Full path tooltip on hover
+    if (m_hoverPath && m_dropdownMode == DropdownMode::Closed && !status.path.empty()) {
+        const std::string tipText = hasError ? ("Expected: " + status.path) : status.path;
+        PangoLayout* layout = pango_cairo_create_layout(m_cr);
+        PangoFontDescription* desc = pango_font_description_from_string("Sans 8.5");
+        pango_layout_set_font_description(layout, desc);
+        pango_font_description_free(desc);
+
+        constexpr double kMaxTipW = kWidth - 48.0;
+        pango_layout_set_width(layout, static_cast<int>(kMaxTipW * PANGO_SCALE));
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_text(layout, tipText.c_str(), -1);
+
+        int tw = 0, th = 0;
+        pango_layout_get_pixel_size(layout, &tw, &th);
+
+        constexpr double kPadX = 10.0;
+        constexpr double kPadY = 6.0;
+        const double boxW = static_cast<double>(tw) + kPadX * 2.0;
+        const double boxH = static_cast<double>(th) + kPadY * 2.0;
+        const double boxX = std::clamp(24.0, 16.0, static_cast<double>(kWidth) - boxW - 16.0);
+        const double boxY = 109.0;
+
+        // Subtle shadow
+        drawRoundedRect(m_cr, boxX + 2.0, boxY + 3.0, boxW, boxH, 6.0);
+        cairo_set_source_rgba(m_cr, 0.0, 0.0, 0.0, 0.45);
+        cairo_fill(m_cr);
+
+        // Tooltip background & border
+        drawRoundedRect(m_cr, boxX, boxY, boxW, boxH, 6.0);
+        cairo_set_source_rgba(m_cr, 0.078, 0.094, 0.133, 0.97);
+        cairo_fill_preserve(m_cr);
+        cairo_set_source_rgb(m_cr, hasError ? 0.85 : 0.32, hasError ? 0.35 : 0.42, hasError ? 0.35 : 0.58);
+        cairo_set_line_width(m_cr, 1.0);
+        cairo_stroke(m_cr);
+
+        cairo_save(m_cr);
+        cairo_set_source_rgb(m_cr, 0.95, 0.97, 1.0);
+        cairo_move_to(m_cr, boxX + kPadX, boxY + kPadY);
+        pango_cairo_show_layout(m_cr, layout);
+        cairo_new_path(m_cr);
+        cairo_restore(m_cr);
+        g_object_unref(layout);
     }
 
     cairo_surface_flush(m_backSurface);

@@ -21,9 +21,11 @@ struct Sf2Status {
     bool loading = false;
     int presetCount = 0;
     int selectedPresetIndex = 0;
+    uint64_t presetHash = 0;
     std::string path;
     std::string firstPresetName;
     std::string error;
+    std::string warning;
     std::vector<PresetEntry> presets;
 };
 
@@ -51,8 +53,10 @@ public:
     void setPortamentoSettings(const PortamentoSettings& porta);
     void setSelectedPreset(int presetIndex);
 
-    void requestLoadAsync(const std::string& path, int initialPresetIndex = 0);
-    bool loadSync(const std::string& path, int initialPresetIndex = 0);
+    void requestLoadAsync(const std::string& path, int initialPresetIndex = 0,
+                          const ExpectedPresetInfo& expected = {});
+    bool loadSync(const std::string& path, int initialPresetIndex = 0,
+                  const ExpectedPresetInfo& expected = {});
 
     void noteOn(int channel, int key, float velocity);
     void noteOff(int channel, int key);
@@ -71,7 +75,8 @@ public:
 
 private:
     void loaderThreadMain();
-    bool loadInternal(const std::string& path, int initialPresetIndex, Sf2Status& outStatus);
+    bool loadInternal(const std::string& path, int initialPresetIndex,
+                      const ExpectedPresetInfo& expected, Sf2Status& outStatus);
     static void configureChannels(tsf* synth, int sampleRate, int presetIndex, float modWheel, float tuningSemitones);
     static void applyEnvelopesToSynth(tsf* synth,
                                       const std::vector<std::vector<tsf_envelope>>& origEnvs,
@@ -112,6 +117,7 @@ private:
     std::condition_variable m_queueCv;
     std::string m_pendingPath;
     int m_pendingPresetIndex = 0;
+    ExpectedPresetInfo m_pendingExpected;
     bool m_hasPendingLoad = false;
     bool m_stopLoader = false;
     std::thread m_loaderThread;

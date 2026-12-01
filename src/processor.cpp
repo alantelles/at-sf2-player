@@ -21,6 +21,17 @@ Processor::Processor() {
         if (status.loaded) {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             m_selectedPresetIndex = status.selectedPresetIndex;
+            m_expectedPreset.active = false;
+            m_expectedPreset.index = status.selectedPresetIndex;
+            m_expectedPreset.sf2PresetCount = status.presetCount;
+            m_expectedPreset.sf2PresetHash = status.presetHash;
+            if (status.selectedPresetIndex >= 0 &&
+                status.selectedPresetIndex < static_cast<int>(status.presets.size())) {
+                const auto& p = status.presets[static_cast<size_t>(status.selectedPresetIndex)];
+                m_expectedPreset.bank = p.bank;
+                m_expectedPreset.program = p.program;
+                m_expectedPreset.name = p.name;
+            }
         }
         sendStatusToController(status);
     });
@@ -180,6 +191,13 @@ tresult PLUGIN_API Processor::setState(IBStream* state) {
         previousPreset = m_selectedPresetIndex;
         m_sf2Path = data.sf2Path;
         m_selectedPresetIndex = data.selectedPresetIndex;
+        m_expectedPreset.active = false;
+        m_expectedPreset.index = data.selectedPresetIndex;
+        m_expectedPreset.bank = data.selectedPresetBank;
+        m_expectedPreset.program = data.selectedPresetProgram;
+        m_expectedPreset.name = data.selectedPresetName;
+        m_expectedPreset.sf2PresetCount = data.sf2PresetCount;
+        m_expectedPreset.sf2PresetHash = data.sf2PresetHash;
     }
 
     if (data.sf2Path != previousPath || (!data.sf2Path.empty() && !m_synth.getStatus().loaded)) {
@@ -212,6 +230,11 @@ tresult PLUGIN_API Processor::getState(IBStream* state) {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         data.sf2Path = m_sf2Path;
         data.selectedPresetIndex = m_selectedPresetIndex;
+        data.selectedPresetBank = m_expectedPreset.bank;
+        data.selectedPresetProgram = m_expectedPreset.program;
+        data.selectedPresetName = m_expectedPreset.name;
+        data.sf2PresetCount = m_expectedPreset.sf2PresetCount;
+        data.sf2PresetHash = m_expectedPreset.sf2PresetHash;
     }
     return data.writeToStream(state) ? kResultOk : kResultFalse;
 }
@@ -474,12 +497,23 @@ tresult PLUGIN_API Processor::notify(IMessage* message) {
         if (attrs->getBinary(kAttrPath, rawData, sizeBytes) == kResultOk && rawData && sizeBytes > 0) {
             newPath.assign(static_cast<const char*>(rawData), sizeBytes);
         }
+        const Sf2Status prevStatus = m_synth.getStatus();
+        const bool wasMissing = !prevStatus.loaded && !prevStatus.path.empty();
+        ExpectedPresetInfo expected;
+        int32_t targetPreset = 0;
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             m_sf2Path = newPath;
-            m_selectedPresetIndex = 0;
+            if (wasMissing) {
+                expected = m_expectedPreset;
+                expected.active = true;
+                targetPreset = m_selectedPresetIndex;
+            } else {
+                m_selectedPresetIndex = 0;
+                m_expectedPreset = ExpectedPresetInfo{};
+            }
         }
-        m_synth.requestLoadAsync(newPath, 0);
+        m_synth.requestLoadAsync(newPath, targetPreset, expected);
         return kResultOk;
     }
 
@@ -528,6 +562,9 @@ void Processor::sendStatusToController(const Sf2Status& status) {
         }
         if (!status.error.empty()) {
             attrs->setBinary(kAttrError, status.error.data(), static_cast<uint32>(status.error.size()));
+        }
+        if (!status.warning.empty()) {
+            attrs->setBinary(kAttrWarning, status.warning.data(), static_cast<uint32>(status.warning.size()));
         }
     }
 
