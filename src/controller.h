@@ -102,6 +102,7 @@ private:
         double reverbSendNorm = kDefaultReverbSendNorm;
         double chorusSendNorm = kDefaultChorusSendNorm;
         double insertBusNorm = kDefaultInsertBusNorm;
+        double panNorm = kDefaultPanNorm;
     };
 
     void notifyView();

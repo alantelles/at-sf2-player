@@ -113,7 +113,9 @@ private:
     void resetEnvelope();
     void setVelocityPoints(double x1, double y1, double x2, double y2);
     void drawSidebar(const Sf2Status& status);
+    void drawSf2Browser(const Sf2Status& status);
     void drawVelocityPanel();
+    void openSf2Browser();
     void selectActiveChannel(int ch);
     void copyActivePart();
     void pasteToActivePart();
@@ -126,6 +128,7 @@ private:
     std::vector<const PresetEntry*> filterPresetsByQuery(const Sf2Status& status) const;
     static double sliderValueFromX(const SliderSpec& spec, int x);
     static double rackVolFromX(int x);
+    static double rackPanFromX(int x);
     static const std::array<SliderSpec, 11>& sliders();
 
     static Rect partRowRect(int ch);
@@ -133,12 +136,20 @@ private:
     static Rect partSoloRect(int ch);
     static Rect partVolTrackRect(int ch);
     static Rect partVolHitRect(int ch);
+    static Rect partPanTrackRect(int ch);
+    static Rect partPanHitRect(int ch);
+    static Rect allVolEncoderRect();
     static Rect copyPartRect();
     static Rect pastePartRect();
     static Rect savePartRect();
     static Rect loadPartRect();
+    static Rect browserModalRect();
+    static Rect browserCloseRect();
+    static Rect browserBankPaneRect();
+    static Rect browserPatchPaneRect();
 
     static Rect loadButtonRect();
+    static Rect presetsButtonRect();
     static Rect pathLineRect();
     static Rect prevBankRect();
     static Rect bankBoxRect();
@@ -175,6 +186,7 @@ private:
     int m_lastMouseY = 0;
 
     bool m_hoverButton = false;
+    bool m_hoverPresetsBtn = false;
     bool m_hoverPath = false;
     bool m_pressedButton = false;
     bool m_hoverPrevBank = false;
@@ -223,6 +235,16 @@ private:
     bool m_hoverSavePart = false;
     bool m_hoverLoadPart = false;
 
+    bool m_browserOpen = false;
+    int m_browserBank = 0;
+    int m_browserBankScroll = 0;
+    int m_browserPatchScroll = 0;
+    int m_hoverBrowserBankRow = -1;
+    int m_hoverBrowserPatchRow = -1;
+    bool m_hoverBrowserClose = false;
+    bool m_draggingBrowserBankScroll = false;
+    bool m_draggingBrowserPatchScroll = false;
+
     int m_hoverSliderIdx = -1;
     int m_draggingSliderIdx = -1;
     int m_activeChannel = 0;
@@ -231,6 +253,13 @@ private:
     int m_hoverSoloCh = -1;
     int m_hoverRackVolCh = -1;
     int m_draggingRackVolCh = -1;
+    int m_hoverRackPanCh = -1;
+    int m_draggingRackPanCh = -1;
+    bool m_hoverAllVol = false;
+    bool m_draggingAllVol = false;
+    int m_allVolAnchorX = 0;
+    double m_allVolDeltaDisplay = 0.0;
+    std::array<double, kNumParts> m_allVolStart{};
     unsigned long m_lastClickTime = 0;
 
     std::atomic<bool> m_needsRedraw{false};

@@ -50,6 +50,7 @@ public:
 
     void setSampleRate(int sampleRate, int maxBlockSize);
     void setPartVolumeGain(int channel, float targetGain);
+    void setPartPan(int channel, float pan);
     void setPartMute(int channel, bool muted);
     void setPartSolo(int channel, bool soloed);
     void setPartReverbSend(int channel, float send);
@@ -91,6 +92,7 @@ private:
     struct PartEngineState {
         int selectedPresetIndex = 0;
         float volumeGain = 0.64f;
+        float pan = 0.5f;
         bool muted = false;
         bool soloed = false;
         float reverbSend = 0.0f;
@@ -133,6 +135,7 @@ private:
     std::vector<ChannelGlideState> m_channelGlide;
 
     int m_sampleRate = 44100;
+    float m_limiterGain = 1.0f;
     std::vector<float> m_scratchBuffer;
     std::vector<float> m_reverbScratch;
     std::vector<float> m_chorusScratch;

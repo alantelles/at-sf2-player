@@ -23,9 +23,9 @@ static const Steinberg::FUID kControllerUID(0x8F4A2C10, 0x9E3D4B7A, 0xA1B2C3D4, 
 constexpr int kNumParts = 16;
 constexpr int kNumInsertBuses = 4;
 constexpr Steinberg::Vst::ParamID kParamStride = 100;
-constexpr int kParamsPerPart = 23;
+constexpr int kParamsPerPart = 24;
 
-// Local parameter IDs (Channel 1 uses 0..22, Channel N uses (N-1)*100 + localId)
+// Local parameter IDs (Channel 1 uses 0..23, Channel N uses (N-1)*100 + localId)
 enum ParamIDs : Steinberg::Vst::ParamID {
     kParamVolume = 0,
     kParamPitchBend = 1,
@@ -50,6 +50,7 @@ enum ParamIDs : Steinberg::Vst::ParamID {
     kParamReverbSend = 20,
     kParamChorusSend = 21,
     kParamInsertBus = 22, // 0 = Main Out, 1..4 = Insert 1..4 (Pre-Volume)
+    kParamPan = 23,
 };
 
 inline constexpr Steinberg::Vst::ParamID makePartParamId(int channel, Steinberg::Vst::ParamID localId) {
@@ -93,6 +94,7 @@ constexpr double kDefaultSoloNorm = 0.0;
 constexpr double kDefaultReverbSendNorm = 0.0;
 constexpr double kDefaultChorusSendNorm = 0.0;
 constexpr double kDefaultInsertBusNorm = 0.0;
+constexpr double kDefaultPanNorm = 0.5;
 
 inline int insertBusFromNorm(double norm) {
     return std::clamp(static_cast<int>(std::lround(std::clamp(norm, 0.0, 1.0) * kNumInsertBuses)), 0, kNumInsertBuses);
@@ -129,7 +131,8 @@ constexpr uint32_t kStateVersion6 = 6;
 constexpr uint32_t kStateVersion7 = 7;
 constexpr uint32_t kStateVersion8 = 8;
 constexpr uint32_t kStateVersion9 = 9;
-constexpr uint32_t kStateVersion = kStateVersion9;
+constexpr uint32_t kStateVersion10 = 10;
+constexpr uint32_t kStateVersion = kStateVersion10;
 
 struct PresetEntry {
     int32_t index = 0;
@@ -355,6 +358,7 @@ struct PartStateData {
     double reverbSendNorm = kDefaultReverbSendNorm;
     double chorusSendNorm = kDefaultChorusSendNorm;
     int32_t insertBus = 0;
+    double panNorm = kDefaultPanNorm;
     int32_t selectedPresetBank = -1;
     int32_t selectedPresetProgram = -1;
     std::string selectedPresetName;
@@ -389,6 +393,7 @@ struct PartStateData {
         if (!writeStreamBytes(stream, &reverbSendNorm, sizeof(reverbSendNorm))) return false;
         if (!writeStreamBytes(stream, &chorusSendNorm, sizeof(chorusSendNorm))) return false;
         if (!writeStreamBytes(stream, &insertBus, sizeof(insertBus))) return false;
+        if (!writeStreamBytes(stream, &panNorm, sizeof(panNorm))) return false;
         if (!writeStreamBytes(stream, &selectedPresetBank, sizeof(selectedPresetBank))) return false;
         if (!writeStreamBytes(stream, &selectedPresetProgram, sizeof(selectedPresetProgram))) return false;
         if (!writeStreamBytes(stream, &presetNameLen, sizeof(presetNameLen))) return false;
@@ -432,6 +437,9 @@ struct PartStateData {
         if (stateVersion >= kStateVersion9) {
             if (!readStreamBytes(stream, &insertBus, sizeof(insertBus))) return false;
         }
+        if (stateVersion >= kStateVersion10) {
+            if (!readStreamBytes(stream, &panNorm, sizeof(panNorm))) return false;
+        }
         if (!readStreamBytes(stream, &selectedPresetBank, sizeof(selectedPresetBank))) return false;
         if (!readStreamBytes(stream, &selectedPresetProgram, sizeof(selectedPresetProgram))) return false;
         if (!readStreamBytes(stream, &presetNameLen, sizeof(presetNameLen))) return false;
@@ -464,6 +472,7 @@ struct PartStateData {
         reverbSendNorm = std::clamp(reverbSendNorm, 0.0, 1.0);
         chorusSendNorm = std::clamp(chorusSendNorm, 0.0, 1.0);
         insertBus = std::clamp<int32_t>(insertBus, 0, kNumInsertBuses);
+        panNorm = std::clamp(panNorm, 0.0, 1.0);
         return true;
     }
 };

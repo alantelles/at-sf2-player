@@ -127,6 +127,7 @@ tresult PLUGIN_API Controller::setComponentState(IBStream* state) {
             cp.reverbSendNorm = pd.reverbSendNorm;
             cp.chorusSendNorm = pd.chorusSendNorm;
             cp.insertBusNorm = insertBusToNorm(pd.insertBus);
+            cp.panNorm = pd.panNorm;
             m_status.selectedPresetIndices[idx] = pd.selectedPresetIndex;
         }
         if (m_status.path != data.sf2Path) {
@@ -342,6 +343,13 @@ tresult PLUGIN_API Controller::getParameterInfo(int32 paramIndex, ParameterInfo&
             info.defaultNormalizedValue = kDefaultInsertBusNorm;
             info.flags = ParameterInfo::kCanAutomate;
             return kResultOk;
+        case kParamPan:
+            setChannelPrefixedTitle(info.title, ch, "Pan");
+            UString128("Pan").copyTo(info.shortTitle, 128);
+            info.stepCount = 0;
+            info.defaultNormalizedValue = kDefaultPanNorm;
+            info.flags = ParameterInfo::kCanAutomate;
+            return kResultOk;
         default:
             return kInvalidArgument;
     }
@@ -412,6 +420,14 @@ tresult PLUGIN_API Controller::getParamStringByValue(ParamID id, ParamValue valu
             UString128(buf).copyTo(string, 128);
             return kResultOk;
         }
+        case kParamPan: {
+            const int pct = static_cast<int>(std::lround((valueNormalized - 0.5) * 200.0));
+            if (pct == 0) std::snprintf(buf, sizeof(buf), "C");
+            else if (pct < 0) std::snprintf(buf, sizeof(buf), "L%d", -pct);
+            else std::snprintf(buf, sizeof(buf), "R%d", pct);
+            UString128(buf).copyTo(string, 128);
+            return kResultOk;
+        }
         default:
             return kInvalidArgument;
     }
@@ -456,6 +472,8 @@ ParamValue PLUGIN_API Controller::normalizedParamToPlain(ParamID id, ParamValue 
             return glideNormToSec(valueNormalized);
         case kParamInsertBus:
             return static_cast<ParamValue>(insertBusFromNorm(valueNormalized));
+        case kParamPan:
+            return (valueNormalized - 0.5) * 200.0;
         default:
             return valueNormalized;
     }
@@ -486,6 +504,8 @@ ParamValue PLUGIN_API Controller::plainParamToNormalized(ParamID id, ParamValue 
             return std::cbrt(std::clamp((plainValue - 0.005) / 1.995, 0.0, 1.0));
         case kParamInsertBus:
             return insertBusToNorm(static_cast<int>(std::lround(plainValue)));
+        case kParamPan:
+            return std::clamp((plainValue / 200.0) + 0.5, 0.0, 1.0);
         default:
             return std::clamp(plainValue, 0.0, 1.0);
     }
@@ -520,6 +540,7 @@ ParamValue PLUGIN_API Controller::getParamNormalized(ParamID id) {
         case kParamReverbSend: return cp.reverbSendNorm;
         case kParamChorusSend: return cp.chorusSendNorm;
         case kParamInsertBus: return cp.insertBusNorm;
+        case kParamPan: return cp.panNorm;
         default: return 0.0;
     }
 }
@@ -556,6 +577,7 @@ tresult PLUGIN_API Controller::setParamNormalized(ParamID id, ParamValue value) 
             case kParamReverbSend: cp.reverbSendNorm = value; break;
             case kParamChorusSend: cp.chorusSendNorm = value; break;
             case kParamInsertBus: cp.insertBusNorm = value; break;
+            case kParamPan: cp.panNorm = value; break;
             default: return kInvalidArgument;
         }
     }
@@ -600,6 +622,7 @@ tresult PLUGIN_API Controller::getMidiControllerAssignment(int32 busIndex, int16
     else if (midiControllerNumber == kCtrlPortaTime) localId = kParamGlideTime;
     else if (midiControllerNumber == kCtrlEff1Depth) localId = kParamReverbSend;
     else if (midiControllerNumber == kCtrlEff3Depth) localId = kParamChorusSend;
+    else if (midiControllerNumber == kCtrlPan) localId = kParamPan;
     else return kResultFalse;
 
     id = makePartParamId(channel, localId);

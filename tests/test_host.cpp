@@ -426,7 +426,7 @@ int main() {
     assert(factory->createInstance(ctrlUid, IEditController::iid, reinterpret_cast<void**>(&ctrl)) == kResultOk);
     assert(ctrl->initialize(hostApp) == kResultOk);
 
-    // Verify all 368 parameters (16 parts x 23) & per-channel MIDI mapping
+    // Verify all 384 parameters (16 parts x 24) & per-channel MIDI mapping
     assert(ctrl->getParameterCount() == kNumParts * kParamsPerPart);
     assert(std::abs(ctrl->getParamNormalized(makePartParamId(0, kParamAdsrEnabled)) - 0.0) < 1e-6);
     assert(std::abs(ctrl->getParamNormalized(makePartParamId(15, kParamAdsrEnabled)) - 0.0) < 1e-6);
@@ -451,8 +451,10 @@ int main() {
     assert(mappedId == makePartParamId(2, kParamReverbSend));
     assert(midiMap->getMidiControllerAssignment(0, 2, kCtrlEff3Depth, mappedId) == kResultTrue);
     assert(mappedId == makePartParamId(2, kParamChorusSend));
+    assert(midiMap->getMidiControllerAssignment(0, 2, kCtrlPan, mappedId) == kResultTrue);
+    assert(mappedId == makePartParamId(2, kParamPan));
     midiMap->release();
-    std::cout << "[PASS] Parameters (368), ADSR default OFF, and per-channel MIDI mappings verified\n";
+    std::cout << "[PASS] Parameters (384), ADSR default OFF, and per-channel MIDI mappings verified\n";
 
     // Check X11 view metadata
     IPlugView* view = ctrl->createView(ViewType::kEditor);
@@ -659,9 +661,10 @@ int main() {
     assert(rmsTail > 0.002f && "Expected audible ADSR release tail after NoteOff");
     std::cout << "[PASS] ADSR release tail verified, RMS=" << rmsTail << "\n";
 
-    // Test Pre-Volume Insert 1 on Ch 3 with Volume = 0.25 (Main Out should remain silent, Insert 1 at unity)
+    // Test Pre-Volume Insert 1 on Ch 3 with Volume = 0.25 and Pan = 0.0 (hard left)
     paramChanges->addSinglePoint(makePartParamId(3, kParamVolume), 0.25);
     paramChanges->addSinglePoint(makePartParamId(3, kParamInsertBus), insertBusToNorm(1));
+    paramChanges->addSinglePoint(makePartParamId(3, kParamPan), 0.0);
     Event insNote{};
     insNote.busIndex = 0;
     insNote.sampleOffset = 0;
@@ -677,9 +680,37 @@ int main() {
     for (int block = 0; block < 4; ++block) {
         assert(audio->process(pdata) == kResultOk);
     }
-    const float rmsIns1 = computeRms(ins1L);
-    assert(rmsIns1 > 0.01f && std::isfinite(rmsIns1));
-    std::cout << "[PASS] Pre-volume Insert 1 rendered on Ch 3, Ins1RMS=" << rmsIns1 << "\n";
+    const float rmsIns1L = computeRms(ins1L);
+    const float rmsIns1R = computeRms(ins1R);
+    assert(rmsIns1L > 0.01f && rmsIns1L > rmsIns1R * 2.0f && std::isfinite(rmsIns1L));
+    std::cout << "[PASS] Pre-volume Insert 1 + Hard-Left Pan rendered on Ch 3, Ins1L=" << rmsIns1L
+              << " Ins1R=" << rmsIns1R << "\n";
+
+    // Test Master Limiter (-0.5 dBFS = ~0.94406) by driving 8 channels on Main Out simultaneously
+    for (int ch = 4; ch < 12; ++ch) {
+        paramChanges->addSinglePoint(makePartParamId(ch, kParamVolume), 1.0);
+        Event hotNote{};
+        hotNote.busIndex = 0;
+        hotNote.sampleOffset = 0;
+        hotNote.type = Event::kNoteOnEvent;
+        hotNote.noteOn.channel = static_cast<int16>(ch);
+        hotNote.noteOn.pitch = 60;
+        hotNote.noteOn.velocity = 1.0f;
+        hotNote.noteOn.noteId = 200 + ch;
+        events->addEvent(hotNote);
+    }
+    assert(audio->process(pdata) == kResultOk);
+    events->clear();
+    paramChanges->clear();
+    float maxMainPeak = 0.0f;
+    for (int block = 0; block < 4; ++block) {
+        assert(audio->process(pdata) == kResultOk);
+        for (int s = 0; s < 512; ++s) {
+            maxMainPeak = std::max(maxMainPeak, std::max(std::abs(outL[s]), std::abs(outR[s])));
+        }
+    }
+    assert(maxMainPeak > 0.1f && maxMainPeak <= 0.94407f);
+    std::cout << "[PASS] Master Limiter (-0.5 dBFS) verified, maxPeak=" << maxMainPeak << "\n";
 
     // Save state and restore into fresh Processor & Controller
     auto* stream = new MemoryStream();
@@ -719,6 +750,7 @@ int main() {
     assert(std::abs(ctrl2->getParamNormalized(kParamReverbSend) - 0.6) < 1e-6);
     assert(std::abs(ctrl2->getParamNormalized(kParamChorusSend) - 0.3) < 1e-6);
     assert(insertBusFromNorm(ctrl2->getParamNormalized(makePartParamId(3, kParamInsertBus))) == 1);
+    assert(std::abs(ctrl2->getParamNormalized(makePartParamId(3, kParamPan)) - 0.0) < 1e-6);
 
     // Also verify VelocityCurve math directly (Linear, Soft, Hard, Fixed)
     VelocityCurve linCurve{0.33, 0.33, 0.67, 0.67};

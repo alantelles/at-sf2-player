@@ -99,6 +99,7 @@ private:
         std::atomic<double> reverbSendNorm{kDefaultReverbSendNorm};
         std::atomic<double> chorusSendNorm{kDefaultChorusSendNorm};
         std::atomic<int> insertBus{0};
+        std::atomic<double> panNorm{kDefaultPanNorm};
     };
 
     void handleParameterChanges(Steinberg::Vst::IParameterChanges* paramChanges);

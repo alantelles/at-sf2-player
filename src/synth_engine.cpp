@@ -13,6 +13,7 @@ namespace SuperSimpleSF2 {
 namespace {
 constexpr int kMaxSynthVoices = 256;
 constexpr float kMinReleaseFloorSec = 0.040f; // 40 ms anti-click release floor
+constexpr float kMasterLimiterCeiling = 0.944060876f; // -0.5 dBFS
 
 std::string formatMissingPatchWarning(const ExpectedPresetInfo& expected) {
     if (expected.bank >= 0 && expected.program >= 0 && !expected.name.empty()) {
@@ -87,6 +88,7 @@ void SynthEngine::setSampleRate(int sampleRate, int maxBlockSize) {
 
     std::lock_guard<std::mutex> lock(m_synthMutex);
     m_sampleRate = sampleRate;
+    m_limiterGain = 1.0f;
     if (static_cast<int>(m_scratchBuffer.size()) < maxBlockSize * 2) {
         const size_t newSize = static_cast<size_t>(maxBlockSize) * 2;
         m_scratchBuffer.resize(newSize, 0.0f);
@@ -131,6 +133,16 @@ void SynthEngine::setPartVolumeGain(int channel, float targetGain) {
     m_parts[static_cast<size_t>(channel)].volumeGain = targetGain;
     if (lock.owns_lock() && m_synth) {
         updateChannelVolumeLocked(channel);
+    }
+}
+
+void SynthEngine::setPartPan(int channel, float pan) {
+    if (channel < 0 || channel >= kNumParts) return;
+    pan = std::clamp(pan, 0.0f, 1.0f);
+    std::unique_lock<std::mutex> lock(m_synthMutex, std::try_to_lock);
+    m_parts[static_cast<size_t>(channel)].pan = pan;
+    if (lock.owns_lock() && m_synth) {
+        tsf_channel_set_pan(m_synth, channel, pan);
     }
 }
 
@@ -380,7 +392,7 @@ void SynthEngine::configureChannels(tsf* synth, int sampleRate,
         const bool audible = !part.muted && (!anySolo || part.soloed);
         const float chVol = (part.insertBus > 0) ? 1.0f : part.volumeGain;
         tsf_channel_set_volume(synth, ch, audible ? chVol : 0.0f);
-        tsf_channel_set_pan(synth, ch, 0.5f);
+        tsf_channel_set_pan(synth, ch, part.pan);
         tsf_channel_set_pitchrange(synth, ch, 2.0f);
         tsf_channel_set_modwheel(synth, ch, part.modWheel);
         tsf_channel_set_tuning(synth, ch, part.tuningSemitones);
@@ -809,8 +821,22 @@ void SynthEngine::render(float* outL, float* outR,
 
         const size_t copyBytes = static_cast<size_t>(chunk) * sizeof(float);
         if (hasMain) {
-            std::memcpy(outL + offset, mainBuf, copyBytes);
-            std::memcpy(outR + offset, mainBuf + chunk, copyBytes);
+            const float releaseCoeff = std::exp(-1.0f / (0.080f * static_cast<float>(m_sampleRate)));
+            for (int i = 0; i < chunk; ++i) {
+                const float l = mainBuf[i];
+                const float r = mainBuf[chunk + i];
+                const float peak = std::max(std::abs(l), std::abs(r));
+                const float desiredGain = (peak > kMasterLimiterCeiling && peak > 1e-9f)
+                                              ? (kMasterLimiterCeiling / peak)
+                                              : 1.0f;
+                if (desiredGain < m_limiterGain) {
+                    m_limiterGain = desiredGain;
+                } else {
+                    m_limiterGain = releaseCoeff * m_limiterGain + (1.0f - releaseCoeff);
+                }
+                outL[offset + i] = l * m_limiterGain;
+                outR[offset + i] = r * m_limiterGain;
+            }
         }
         if (hasRev) {
             std::memcpy(revL + offset, revBuf, copyBytes);

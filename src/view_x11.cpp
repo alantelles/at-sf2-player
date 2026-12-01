@@ -196,6 +196,7 @@ void formatSliderValue(ParamID id, double norm, char* buf, size_t size) {
     }
 }
 
+
 std::string runDialogCommand(const std::vector<const char*>& argv) {
     int pipefd[2];
     if (pipe(pipefd) != 0) return "";
@@ -332,6 +333,7 @@ X11View::~X11View() {
     }
 }
 
+
 IMPLEMENT_REFCOUNT(X11View)
 
 tresult PLUGIN_API X11View::queryInterface(const TUID _iid, void** obj) {
@@ -467,6 +469,30 @@ std::vector<const PresetEntry*> X11View::filterPresetsByQuery(const Sf2Status& s
 tresult PLUGIN_API X11View::onWheel(float distance) {
     if (!m_controller) return kResultFalse;
 
+    if (m_browserOpen) {
+        const Sf2Status status = m_controller->getUiStatus();
+        const int mx = m_lastMouseX - kSidebarWidth;
+        const int my = m_lastMouseY;
+        const int delta = -static_cast<int>(std::round(distance));
+        if (browserBankPaneRect().contains(mx, my)) {
+            const int total = static_cast<int>(collectBanks(status).size());
+            const int visibleRows = static_cast<int>(browserBankPaneRect().h / kPopupRowHeight);
+            const int maxScroll = std::max(0, total - visibleRows);
+            m_browserBankScroll = std::clamp(m_browserBankScroll + delta, 0, maxScroll);
+            requestRedraw();
+            return kResultTrue;
+        }
+        if (browserPatchPaneRect().contains(mx, my)) {
+            const int total = static_cast<int>(collectPatchesInBank(status, m_browserBank).size());
+            const int visibleRows = static_cast<int>(browserPatchPaneRect().h / kPopupRowHeight);
+            const int maxScroll = std::max(0, total - visibleRows);
+            m_browserPatchScroll = std::clamp(m_browserPatchScroll + delta, 0, maxScroll);
+            requestRedraw();
+            return kResultTrue;
+        }
+        return kResultTrue;
+    }
+
     if (m_dropdownMode != DropdownMode::Closed) {
         const Sf2Status status = m_controller->getUiStatus();
         int total = 0;
@@ -483,8 +509,32 @@ tresult PLUGIN_API X11View::onWheel(float distance) {
         return kResultTrue;
     }
 
+    if (m_hoverAllVol) {
+        const double delta = static_cast<double>(distance) * 0.03;
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            const ParamID pid = makePartParamId(ch, kParamVolume);
+            const double next = std::clamp(m_controller->getParamNormalized(pid) + delta, 0.0, 1.0);
+            m_controller->beginParamEdit(pid);
+            m_controller->setParamFromView(pid, next);
+            m_controller->endParamEdit(pid);
+        }
+        requestRedraw();
+        return kResultTrue;
+    }
+
     if (m_hoverRackVolCh >= 0 && m_hoverRackVolCh < kNumParts) {
         const ParamID pid = makePartParamId(m_hoverRackVolCh, kParamVolume);
+        double cur = m_controller->getParamNormalized(pid);
+        cur = std::clamp(cur + static_cast<double>(distance) * 0.04, 0.0, 1.0);
+        m_controller->beginParamEdit(pid);
+        m_controller->setParamFromView(pid, cur);
+        m_controller->endParamEdit(pid);
+        requestRedraw();
+        return kResultTrue;
+    }
+
+    if (m_hoverRackPanCh >= 0 && m_hoverRackPanCh < kNumParts) {
+        const ParamID pid = makePartParamId(m_hoverRackPanCh, kParamPan);
         double cur = m_controller->getParamNormalized(pid);
         cur = std::clamp(cur + static_cast<double>(distance) * 0.04, 0.0, 1.0);
         m_controller->beginParamEdit(pid);
@@ -602,6 +652,11 @@ bool X11View::handleSearchKey(char asciiChar, int virtualKeyCode) {
 }
 
 tresult PLUGIN_API X11View::onKeyDown(char16 key, int16 keyCode, int16 /*modifiers*/) {
+    if (m_browserOpen && keyCode == KEY_ESCAPE) {
+        m_browserOpen = false;
+        m_needsRedraw.store(true);
+        return kResultTrue;
+    }
     if (!m_searchFocused) return kResultFalse;
     const char ascii = (key >= 0x20 && key <= 0x7E) ? static_cast<char>(key) : 0;
     return handleSearchKey(ascii, keyCode) ? kResultTrue : kResultFalse;
@@ -671,6 +726,7 @@ void PLUGIN_API X11View::onFDIsSet(Linux::FileDescriptor /*fd*/) {
     }
 }
 
+
 void PLUGIN_API X11View::onTimer() {
     if (!m_attached || !m_display) return;
 
@@ -702,6 +758,7 @@ void PLUGIN_API X11View::onTimer() {
         draw();
     }
 }
+
 
 void X11View::requestRedraw() {
     m_needsRedraw.store(true);
@@ -784,8 +841,10 @@ void X11View::processXEvents() {
     }
 }
 
-X11View::Rect X11View::loadButtonRect()  { return {354.0, 49.0, 112.0, 32.0}; }
-X11View::Rect X11View::pathLineRect()    { return {26.0, 84.0, 448.0, 22.0}; }
+
+X11View::Rect X11View::loadButtonRect()    { return {354.0, 49.0, 112.0, 32.0}; }
+X11View::Rect X11View::presetsButtonRect() { return {392.0, 152.0, 78.0, 26.0}; }
+X11View::Rect X11View::pathLineRect()      { return {26.0, 84.0, 448.0, 22.0}; }
 
 X11View::Rect X11View::prevBankRect()    { return {66.0, 120.0, 22.0, 26.0}; }
 X11View::Rect X11View::bankBoxRect()     { return {90.0, 120.0, 64.0, 26.0}; }
@@ -795,8 +854,8 @@ X11View::Rect X11View::prevPatchRect()   { return {228.0, 120.0, 22.0, 26.0}; }
 X11View::Rect X11View::patchBoxRect()    { return {252.0, 120.0, 194.0, 26.0}; }
 X11View::Rect X11View::nextPatchRect()   { return {448.0, 120.0, 22.0, 26.0}; }
 
-X11View::Rect X11View::searchBoxRect()   { return {30.0, 152.0, 440.0, 26.0}; }
-X11View::Rect X11View::searchClearRect() { return {444.0, 154.0, 24.0, 22.0}; }
+X11View::Rect X11View::searchBoxRect()   { return {30.0, 152.0, 356.0, 26.0}; }
+X11View::Rect X11View::searchClearRect() { return {360.0, 154.0, 24.0, 22.0}; }
 
 X11View::Rect X11View::activePopupRect(DropdownMode mode) {
     const double h = kPopupMaxVisibleRows * kPopupRowHeight + 4.0;
@@ -932,18 +991,36 @@ X11View::Rect X11View::partSoloRect(int ch) {
 
 X11View::Rect X11View::partVolTrackRect(int ch) {
     const Rect row = partRowRect(ch);
-    return {row.x + 190.0, row.y + 8.5, 70.0, 5.0};
+    return {row.x + 159.0, row.y + 8.5, 50.0, 5.0};
 }
 
 X11View::Rect X11View::partVolHitRect(int ch) {
     const Rect row = partRowRect(ch);
-    return {row.x + 186.0, row.y, 78.0, row.h};
+    return {row.x + 157.0, row.y, 54.0, row.h};
+}
+
+X11View::Rect X11View::partPanTrackRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 216.0, row.y + 8.5, 44.0, 5.0};
+}
+
+X11View::Rect X11View::partPanHitRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 213.0, row.y, 50.0, row.h};
+}
+
+X11View::Rect X11View::allVolEncoderRect() {
+    return {92.0, 458.0, 186.0, 20.0};
 }
 
 X11View::Rect X11View::copyPartRect()  { return {292.0, 10.0, 56.0, 22.0}; }
 X11View::Rect X11View::pastePartRect() { return {354.0, 10.0, 82.0, 22.0}; }
-X11View::Rect X11View::savePartRect()  { return {444.0, 10.0, 74.0, 22.0}; }
-X11View::Rect X11View::loadPartRect()  { return {524.0, 10.0, 74.0, 22.0}; }
+X11View::Rect X11View::savePartRect()     { return {444.0, 10.0, 74.0, 22.0}; }
+X11View::Rect X11View::loadPartRect()     { return {524.0, 10.0, 74.0, 22.0}; }
+X11View::Rect X11View::browserModalRect() { return {18.0, 42.0, 664.0, 444.0}; }
+X11View::Rect X11View::browserCloseRect() { return {614.0, 48.0, 58.0, 22.0}; }
+X11View::Rect X11View::browserBankPaneRect()  { return {28.0, 98.0, 210.0, 376.0}; }
+X11View::Rect X11View::browserPatchPaneRect() { return {246.0, 98.0, 426.0, 376.0}; }
 
 void X11View::applyPartValuesToActiveChannel(int presetIndex, const std::array<double, kParamsPerPart>& params) {
     if (!m_controller) return;
@@ -954,7 +1031,7 @@ void X11View::applyPartValuesToActiveChannel(int presetIndex, const std::array<d
         kParamCoarseTune, kParamFineTune,
         kParamPortamentoEnabled, kParamPortamentoMode, kParamGlideTime,
         kParamVelP1X, kParamVelP1Y, kParamVelP2X, kParamVelP2Y,
-        kParamInsertBus,
+        kParamInsertBus, kParamPan,
     };
     for (ParamID localId : kCopyableParams) {
         const ParamID dstId = activeParam(localId);
@@ -1029,6 +1106,7 @@ bool X11View::savePartPresetToFile(const std::string& path) const {
     out << "velP2X=" << param(kParamVelP2X) << "\n";
     out << "velP2Y=" << param(kParamVelP2Y) << "\n";
     out << "insertBus=" << param(kParamInsertBus) << "\n";
+    out << "pan=" << param(kParamPan) << "\n";
     return out.good();
 }
 
@@ -1062,6 +1140,7 @@ bool X11View::loadPartPresetFromFile(const std::string& path) {
     params[kParamVelP2X] = kDefaultVelP2X;
     params[kParamVelP2Y] = kDefaultVelP2Y;
     params[kParamInsertBus] = kDefaultInsertBusNorm;
+    params[kParamPan] = kDefaultPanNorm;
 
     int presetIdx = 0;
     int bank = -1;
@@ -1101,6 +1180,7 @@ bool X11View::loadPartPresetFromFile(const std::string& path) {
         else if (key == "velP2X") parseDouble(kParamVelP2X);
         else if (key == "velP2Y") parseDouble(kParamVelP2Y);
         else if (key == "insertBus") parseDouble(kParamInsertBus);
+        else if (key == "pan") parseDouble(kParamPan);
     }
 
     const Sf2Status status = m_controller->getUiStatus();
@@ -1122,6 +1202,11 @@ double X11View::rackVolFromX(int x) {
     return std::clamp((static_cast<double>(x) - tr.x) / tr.w, 0.0, 1.0);
 }
 
+double X11View::rackPanFromX(int x) {
+    const Rect tr = partPanTrackRect(0);
+    return std::clamp((static_cast<double>(x) - tr.x) / tr.w, 0.0, 1.0);
+}
+
 void X11View::selectActiveChannel(int ch) {
     ch = std::clamp(ch, 0, kNumParts - 1);
     if (ch == m_activeChannel) return;
@@ -1130,6 +1215,43 @@ void X11View::selectActiveChannel(int ch) {
     m_searchFocused = false;
     m_hoverPopupRow = -1;
     m_menuScrollOffset = 0;
+    if (m_browserOpen && m_controller) {
+        const Sf2Status status = m_controller->getUiStatus();
+        m_browserBank = currentSelectedBank(status, m_activeChannel);
+        m_browserPatchScroll = 0;
+    }
+    m_needsRedraw.store(true);
+}
+
+void X11View::openSf2Browser() {
+    if (!m_controller) return;
+    const Sf2Status status = m_controller->getUiStatus();
+    if (!status.loaded || status.presets.empty()) return;
+
+    m_dropdownMode = DropdownMode::Closed;
+    m_searchFocused = false;
+    m_browserOpen = true;
+    m_browserBank = currentSelectedBank(status, m_activeChannel);
+
+    const auto banks = collectBanks(status);
+    auto bit = std::find(banks.begin(), banks.end(), m_browserBank);
+    const int bPos = (bit != banks.end()) ? static_cast<int>(bit - banks.begin()) : 0;
+    const int bankVis = static_cast<int>(browserBankPaneRect().h / kPopupRowHeight);
+    m_browserBankScroll = std::clamp(bPos - 3, 0, std::max(0, static_cast<int>(banks.size()) - bankVis));
+
+    const auto patches = collectPatchesInBank(status, m_browserBank);
+    const int activePresetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
+    int pPos = 0;
+    for (int i = 0; i < static_cast<int>(patches.size()); ++i) {
+        if (patches[static_cast<size_t>(i)]->index == activePresetIdx) {
+            pPos = i;
+            break;
+        }
+    }
+    const int patchVis = static_cast<int>(browserPatchPaneRect().h / kPopupRowHeight);
+    m_browserPatchScroll = std::clamp(pPos - 3, 0, std::max(0, static_cast<int>(patches.size()) - patchVis));
+    m_hoverBrowserBankRow = -1;
+    m_hoverBrowserPatchRow = -1;
     m_needsRedraw.store(true);
 }
 
@@ -1142,6 +1264,7 @@ void X11View::ensureAdsrEnabledIfNeeded(const SliderSpec& spec) {
         m_controller->endParamEdit(adsrId);
     }
 }
+
 
 void X11View::resetTuning() {
     if (!m_controller) return;
@@ -1205,6 +1328,7 @@ void X11View::stepBank(int delta) {
         m_controller->requestSelectPreset(m_activeChannel, patches[0]->index);
     }
 }
+
 
 void X11View::stepPatch(int delta) {
     if (!m_controller) return;
@@ -1311,16 +1435,110 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
                 m_needsRedraw.store(true);
                 return;
             }
+            if (partPanHitRect(ch).contains(x, y)) {
+                const bool isDoubleClick = (timeMs - m_lastClickTime) < 300;
+                m_lastClickTime = timeMs;
+                const ParamID pid = makePartParamId(ch, kParamPan);
+                m_draggingRackPanCh = ch;
+                m_controller->beginParamEdit(pid);
+                const double val = isDoubleClick ? kDefaultPanNorm : rackPanFromX(x);
+                m_controller->setParamFromView(pid, val);
+                if (isDoubleClick) {
+                    m_draggingRackPanCh = -1;
+                    m_controller->endParamEdit(pid);
+                }
+                m_needsRedraw.store(true);
+                return;
+            }
             if (partRowRect(ch).contains(x, y)) {
                 selectActiveChannel(ch);
                 return;
             }
+        }
+        if (allVolEncoderRect().contains(x, y)) {
+            m_draggingAllVol = true;
+            m_allVolAnchorX = x;
+            m_allVolDeltaDisplay = 0.0;
+            for (int ch = 0; ch < kNumParts; ++ch) {
+                const ParamID pid = makePartParamId(ch, kParamVolume);
+                m_allVolStart[static_cast<size_t>(ch)] = m_controller->getParamNormalized(pid);
+                m_controller->beginParamEdit(pid);
+            }
+            m_needsRedraw.store(true);
+            return;
         }
         m_needsRedraw.store(true);
         return;
     }
 
     const int mx = x - kSidebarWidth;
+
+    if (m_browserOpen && m_controller) {
+        const Sf2Status status = m_controller->getUiStatus();
+        const Rect modal = browserModalRect();
+        if (!modal.contains(mx, y) || browserCloseRect().contains(mx, y)) {
+            m_browserOpen = false;
+            m_needsRedraw.store(true);
+            return;
+        }
+        const Rect bPane = browserBankPaneRect();
+        const Rect pPane = browserPatchPaneRect();
+        const auto banks = collectBanks(status);
+        const auto patches = collectPatchesInBank(status, m_browserBank);
+
+        if (bPane.contains(mx, y)) {
+            const int total = static_cast<int>(banks.size());
+            const int vis = static_cast<int>(bPane.h / kPopupRowHeight);
+            const bool hasScroll = total > vis;
+            if (hasScroll && mx >= (bPane.x + bPane.w - kScrollbarWidth - 4.0)) {
+                m_draggingBrowserBankScroll = true;
+                const double t = std::clamp((static_cast<double>(y) - bPane.y) / bPane.h, 0.0, 1.0);
+                m_browserBankScroll = static_cast<int>(std::lround(t * std::max(0, total - vis)));
+                m_needsRedraw.store(true);
+                return;
+            }
+            const int row = static_cast<int>((static_cast<double>(y) - bPane.y - 2.0) / kPopupRowHeight);
+            const int itemIdx = m_browserBankScroll + row;
+            if (row >= 0 && itemIdx >= 0 && itemIdx < total) {
+                m_browserBank = banks[static_cast<size_t>(itemIdx)];
+                m_browserPatchScroll = 0;
+                m_needsRedraw.store(true);
+            }
+            return;
+        }
+        if (pPane.contains(mx, y)) {
+            const int total = static_cast<int>(patches.size());
+            const int vis = static_cast<int>(pPane.h / kPopupRowHeight);
+            const bool hasScroll = total > vis;
+            if (hasScroll && mx >= (pPane.x + pPane.w - kScrollbarWidth - 4.0)) {
+                m_draggingBrowserPatchScroll = true;
+                const double t = std::clamp((static_cast<double>(y) - pPane.y) / pPane.h, 0.0, 1.0);
+                m_browserPatchScroll = static_cast<int>(std::lround(t * std::max(0, total - vis)));
+                m_needsRedraw.store(true);
+                return;
+            }
+            const int row = static_cast<int>((static_cast<double>(y) - pPane.y - 2.0) / kPopupRowHeight);
+            const int itemIdx = m_browserPatchScroll + row;
+            if (row >= 0 && itemIdx >= 0 && itemIdx < total) {
+                const bool isDoubleClick = (itemIdx == m_lastSearchClickRow) && ((timeMs - m_lastSearchClickTime) < 350);
+                m_lastSearchClickRow = itemIdx;
+                m_lastSearchClickTime = timeMs;
+                m_controller->requestSelectPreset(m_activeChannel, patches[static_cast<size_t>(itemIdx)]->index);
+                if (isDoubleClick) {
+                    m_browserOpen = false;
+                }
+                m_needsRedraw.store(true);
+            }
+            return;
+        }
+        return;
+    }
+
+    // Click "Presets" button next to search box to open 2-pane Bank/Patch Browser modal
+    if (presetsButtonRect().contains(mx, y) && m_controller) {
+        openSf2Browser();
+        return;
+    }
 
     // Handle Search Clear button first
     if (!m_searchQuery.empty() && searchClearRect().contains(mx, y)) {
@@ -1601,6 +1819,7 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
     }
 }
 
+
 void X11View::handleButtonRelease(int x, int y, unsigned int button) {
     if (button != Button1) return;
 
@@ -1613,8 +1832,34 @@ void X11View::handleButtonRelease(int x, int y, unsigned int button) {
         m_needsRedraw.store(true);
     }
 
+    if (m_draggingRackPanCh >= 0) {
+        const int ch = m_draggingRackPanCh;
+        m_draggingRackPanCh = -1;
+        if (m_controller) {
+            m_controller->endParamEdit(makePartParamId(ch, kParamPan));
+        }
+        m_needsRedraw.store(true);
+    }
+
+    if (m_draggingAllVol) {
+        m_draggingAllVol = false;
+        m_allVolDeltaDisplay = 0.0;
+        if (m_controller) {
+            for (int ch = 0; ch < kNumParts; ++ch) {
+                m_controller->endParamEdit(makePartParamId(ch, kParamVolume));
+            }
+        }
+        m_needsRedraw.store(true);
+    }
+
     if (m_draggingScrollbar) {
         m_draggingScrollbar = false;
+        m_needsRedraw.store(true);
+    }
+
+    if (m_draggingBrowserBankScroll || m_draggingBrowserPatchScroll) {
+        m_draggingBrowserBankScroll = false;
+        m_draggingBrowserPatchScroll = false;
         m_needsRedraw.store(true);
     }
 
@@ -1653,6 +1898,7 @@ void X11View::handleButtonRelease(int x, int y, unsigned int button) {
     }
 }
 
+
 void X11View::handleMotion(int x, int y) {
     if (m_draggingRackVolCh >= 0 && m_controller) {
         const ParamID pid = makePartParamId(m_draggingRackVolCh, kParamVolume);
@@ -1661,7 +1907,64 @@ void X11View::handleMotion(int x, int y) {
         return;
     }
 
+    if (m_draggingRackPanCh >= 0 && m_controller) {
+        const ParamID pid = makePartParamId(m_draggingRackPanCh, kParamPan);
+        m_controller->setParamFromView(pid, rackPanFromX(x));
+        m_needsRedraw.store(true);
+        return;
+    }
+
+    if (m_draggingAllVol && m_controller) {
+        const double delta = static_cast<double>(x - m_allVolAnchorX) / 160.0;
+        m_allVolDeltaDisplay = std::clamp(delta, -1.0, 1.0);
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            const ParamID pid = makePartParamId(ch, kParamVolume);
+            const double next = std::clamp(m_allVolStart[static_cast<size_t>(ch)] + delta, 0.0, 1.0);
+            m_controller->setParamFromView(pid, next);
+        }
+        m_needsRedraw.store(true);
+        return;
+    }
+
     const int mx = x - kSidebarWidth;
+
+    if (m_browserOpen && m_controller) {
+        const Sf2Status status = m_controller->getUiStatus();
+        const Rect bPane = browserBankPaneRect();
+        const Rect pPane = browserPatchPaneRect();
+        if (m_draggingBrowserBankScroll) {
+            const int total = static_cast<int>(collectBanks(status).size());
+            const int vis = static_cast<int>(bPane.h / kPopupRowHeight);
+            const double t = std::clamp((static_cast<double>(y) - bPane.y) / bPane.h, 0.0, 1.0);
+            m_browserBankScroll = static_cast<int>(std::lround(t * std::max(0, total - vis)));
+            m_needsRedraw.store(true);
+            return;
+        }
+        if (m_draggingBrowserPatchScroll) {
+            const int total = static_cast<int>(collectPatchesInBank(status, m_browserBank).size());
+            const int vis = static_cast<int>(pPane.h / kPopupRowHeight);
+            const double t = std::clamp((static_cast<double>(y) - pPane.y) / pPane.h, 0.0, 1.0);
+            m_browserPatchScroll = static_cast<int>(std::lround(t * std::max(0, total - vis)));
+            m_needsRedraw.store(true);
+            return;
+        }
+        const bool nextClose = browserCloseRect().contains(mx, y);
+        int nextBRow = -1;
+        int nextPRow = -1;
+        if (bPane.contains(mx, y) && mx < (bPane.x + bPane.w - kScrollbarWidth - 4.0)) {
+            nextBRow = static_cast<int>((static_cast<double>(y) - bPane.y - 2.0) / kPopupRowHeight);
+        }
+        if (pPane.contains(mx, y) && mx < (pPane.x + pPane.w - kScrollbarWidth - 4.0)) {
+            nextPRow = static_cast<int>((static_cast<double>(y) - pPane.y - 2.0) / kPopupRowHeight);
+        }
+        if (nextClose != m_hoverBrowserClose || nextBRow != m_hoverBrowserBankRow || nextPRow != m_hoverBrowserPatchRow) {
+            m_hoverBrowserClose = nextClose;
+            m_hoverBrowserBankRow = nextBRow;
+            m_hoverBrowserPatchRow = nextPRow;
+            m_needsRedraw.store(true);
+        }
+        return;
+    }
 
     if (m_draggingScrollbar && m_dropdownMode != DropdownMode::Closed && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
@@ -1707,12 +2010,18 @@ void X11View::handleMotion(int x, int y) {
     int nextMuteCh = -1;
     int nextSoloCh = -1;
     int nextRackVolCh = -1;
+    int nextRackPanCh = -1;
+    bool nextHoverAllVol = false;
     if (x < kSidebarWidth) {
         for (int ch = 0; ch < kNumParts; ++ch) {
             if (partMuteRect(ch).contains(x, y)) { nextMuteCh = ch; break; }
             if (partSoloRect(ch).contains(x, y)) { nextSoloCh = ch; break; }
             if (partVolHitRect(ch).contains(x, y)) { nextRackVolCh = ch; break; }
+            if (partPanHitRect(ch).contains(x, y)) { nextRackPanCh = ch; break; }
             if (partRowRect(ch).contains(x, y)) { nextPartRow = ch; break; }
+        }
+        if (allVolEncoderRect().contains(x, y)) {
+            nextHoverAllVol = true;
         }
     }
 
@@ -1736,6 +2045,7 @@ void X11View::handleMotion(int x, int y) {
     const bool hoverSavePart = !menuOpen && savePartRect().contains(x, y);
     const bool hoverLoadPart = !menuOpen && loadPartRect().contains(x, y);
     const bool hoverBtn = !menuOpen && loadButtonRect().contains(mx, y);
+    const bool hoverPresets = !menuOpen && presetsButtonRect().contains(mx, y);
     const bool hoverPath = !menuOpen && pathLineRect().contains(mx, y);
     const bool hoverPB = !menuOpen && prevBankRect().contains(mx, y);
     const bool hoverNB = !menuOpen && nextBankRect().contains(mx, y);
@@ -1793,7 +2103,7 @@ void X11View::handleMotion(int x, int y) {
 
     if (hoverCopy != m_hoverCopyPart || hoverPaste != m_hoverPastePart ||
         hoverSavePart != m_hoverSavePart || hoverLoadPart != m_hoverLoadPart ||
-        hoverBtn != m_hoverButton || hoverPath != m_hoverPath || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
+        hoverBtn != m_hoverButton || hoverPresets != m_hoverPresetsBtn || hoverPath != m_hoverPath || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
         hoverBB != m_hoverBankBox || hoverPP != m_hoverPrevPatch || hoverNP != m_hoverNextPatch ||
         hoverPaB != m_hoverPatchBox || hoverSrch != m_hoverSearchBox || hoverClr != m_hoverSearchClear ||
         hoverRstTune != m_hoverResetTune || hoverPortaTog != m_hoverPortaToggle ||
@@ -1803,7 +2113,8 @@ void X11View::handleMotion(int x, int y) {
         nextVelPtHover != m_hoverVelPoint ||
         nextSliderHover != m_hoverSliderIdx || nextPopupRow != m_hoverPopupRow ||
         nextHoverScroll != m_hoverScrollbar || nextPartRow != m_hoverPartRow ||
-        nextMuteCh != m_hoverMuteCh || nextSoloCh != m_hoverSoloCh || nextRackVolCh != m_hoverRackVolCh) {
+        nextMuteCh != m_hoverMuteCh || nextSoloCh != m_hoverSoloCh || nextRackVolCh != m_hoverRackVolCh ||
+        nextRackPanCh != m_hoverRackPanCh || nextHoverAllVol != m_hoverAllVol) {
         m_hoverCopyPart = hoverCopy;
         m_hoverPastePart = hoverPaste;
         m_hoverSavePart = hoverSavePart;
@@ -1812,7 +2123,10 @@ void X11View::handleMotion(int x, int y) {
         m_hoverMuteCh = nextMuteCh;
         m_hoverSoloCh = nextSoloCh;
         m_hoverRackVolCh = nextRackVolCh;
+        m_hoverRackPanCh = nextRackPanCh;
+        m_hoverAllVol = nextHoverAllVol;
         m_hoverButton = hoverBtn;
+        m_hoverPresetsBtn = hoverPresets;
         m_hoverPath = hoverPath;
         m_hoverPrevBank = hoverPB;
         m_hoverNextBank = hoverNB;
@@ -1837,6 +2151,7 @@ void X11View::handleMotion(int x, int y) {
         m_needsRedraw.store(true);
     }
 }
+
 
 void X11View::launchFilePicker() {
     if (m_pickerState->open.exchange(true)) {
@@ -2027,6 +2342,152 @@ void X11View::drawDropdown(const Sf2Status& status) {
     }
 }
 
+
+void X11View::drawSf2Browser(const Sf2Status& status) {
+    // Dim backdrop over main panel
+    cairo_set_source_rgba(m_cr, 0.04, 0.05, 0.08, 0.72);
+    cairo_rectangle(m_cr, 0.0, 38.0, static_cast<double>(kMainWidth), static_cast<double>(kHeight) - 38.0);
+    cairo_fill(m_cr);
+
+    const Rect modal = browserModalRect();
+    drawRoundedRect(m_cr, modal.x + 3.0, modal.y + 4.0, modal.w, modal.h, 8.0);
+    cairo_set_source_rgba(m_cr, 0.0, 0.0, 0.0, 0.55);
+    cairo_fill(m_cr);
+
+    drawRoundedRect(m_cr, modal.x, modal.y, modal.w, modal.h, 8.0);
+    cairo_set_source_rgb(m_cr, 0.115, 0.133, 0.176);
+    cairo_fill_preserve(m_cr);
+    cairo_set_source_rgb(m_cr, 0.28, 0.34, 0.45);
+    cairo_set_line_width(m_cr, 1.2);
+    cairo_stroke(m_cr);
+
+    // Header
+    std::string sf2Name = basenameOf(status.path);
+    if (sf2Name.empty()) sf2Name = "SoundFont";
+    char hdrBuf[256] = {};
+    std::snprintf(hdrBuf, sizeof(hdrBuf), "SoundFont Browser  •  %s  (Part %02d)",
+                  sf2Name.c_str(), m_activeChannel + 1);
+    drawText(m_cr, hdrBuf, modal.x + 12.0, modal.y + 10.0, modal.w - 88.0, "Sans Bold 10",
+             0.94, 0.96, 0.99, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+
+    // Close button
+    const Rect cbtn = browserCloseRect();
+    drawRoundedRect(m_cr, cbtn.x, cbtn.y, cbtn.w, cbtn.h, 11.0);
+    cairo_set_source_rgb(m_cr, m_hoverBrowserClose ? 0.294 : 0.20,
+                         m_hoverBrowserClose ? 0.561 : 0.24,
+                         m_hoverBrowserClose ? 0.980 : 0.31);
+    cairo_fill(m_cr);
+    drawText(m_cr, "Close", cbtn.x, cbtn.y + 4.0, cbtn.w, "Sans Bold 8.5",
+             1.0, 1.0, 1.0, 1.0, PANGO_ALIGN_CENTER);
+
+    // Pane titles
+    const Rect bPane = browserBankPaneRect();
+    const Rect pPane = browserPatchPaneRect();
+    drawText(m_cr, "BANKS", bPane.x + 4.0, bPane.y - 18.0, bPane.w, "Sans Bold 8.5",
+             0.62, 0.70, 0.82, 1.0);
+    char patchHdr[64] = {};
+    std::snprintf(patchHdr, sizeof(patchHdr), "PATCHES IN %s", formatBankLabel(m_browserBank).c_str());
+    drawText(m_cr, patchHdr, pPane.x + 4.0, pPane.y - 18.0, pPane.w, "Sans Bold 8.5",
+             0.62, 0.70, 0.82, 1.0);
+
+    // Pane backgrounds
+    auto drawPaneBg = [&](const Rect& r) {
+        drawRoundedRect(m_cr, r.x, r.y, r.w, r.h, 6.0);
+        cairo_set_source_rgb(m_cr, 0.085, 0.098, 0.128);
+        cairo_fill_preserve(m_cr);
+        cairo_set_source_rgb(m_cr, 0.22, 0.26, 0.34);
+        cairo_set_line_width(m_cr, 1.0);
+        cairo_stroke(m_cr);
+    };
+    drawPaneBg(bPane);
+    drawPaneBg(pPane);
+
+    // Left Pane: Banks
+    const auto banks = collectBanks(status);
+    const int bankTotal = static_cast<int>(banks.size());
+    const int bankVis = static_cast<int>(bPane.h / kPopupRowHeight);
+    const bool bankHasScroll = bankTotal > bankVis;
+    const double bankRowW = bankHasScroll ? (bPane.w - kScrollbarWidth - 8.0) : (bPane.w - 6.0);
+
+    for (int r = 0; r < bankVis; ++r) {
+        const int idx = m_browserBankScroll + r;
+        if (idx < 0 || idx >= bankTotal) break;
+        const int b = banks[static_cast<size_t>(idx)];
+        const double ry = bPane.y + 2.0 + r * kPopupRowHeight;
+        const bool isSel = (b == m_browserBank);
+        const bool isHov = (r == m_hoverBrowserBankRow);
+        if (isSel || isHov) {
+            drawRoundedRect(m_cr, bPane.x + 3.0, ry + 1.0, bankRowW, kPopupRowHeight - 2.0, 4.0);
+            if (isSel) cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+            else cairo_set_source_rgb(m_cr, 0.18, 0.22, 0.29);
+            cairo_fill(m_cr);
+        }
+        const std::string bLabel = formatBankLabel(b);
+        drawText(m_cr, bLabel.c_str(), bPane.x + 10.0, ry + 3.0, bankRowW - 14.0, "Sans 9",
+                 0.94, 0.96, 0.99, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+    }
+
+    if (bankHasScroll) {
+        const double barX = bPane.x + bPane.w - kScrollbarWidth - 3.0;
+        const double barY = bPane.y + 4.0;
+        const double barH = bPane.h - 8.0;
+        const double thumbH = std::max(24.0, barH * (static_cast<double>(bankVis) / bankTotal));
+        const double maxScroll = static_cast<double>(bankTotal - bankVis);
+        const double thumbY = barY + (barH - thumbH) * (m_browserBankScroll / maxScroll);
+        drawRoundedRect(m_cr, barX, barY, kScrollbarWidth, barH, 6.0);
+        cairo_set_source_rgb(m_cr, 0.06, 0.07, 0.10);
+        cairo_fill(m_cr);
+        drawRoundedRect(m_cr, barX + 2.0, thumbY, kScrollbarWidth - 4.0, thumbH, 5.0);
+        cairo_set_source_rgb(m_cr, m_draggingBrowserBankScroll ? 0.45 : 0.35,
+                             m_draggingBrowserBankScroll ? 0.58 : 0.43,
+                             m_draggingBrowserBankScroll ? 0.78 : 0.56);
+        cairo_fill(m_cr);
+    }
+
+    // Right Pane: Patches in selected bank
+    const auto patches = collectPatchesInBank(status, m_browserBank);
+    const int patchTotal = static_cast<int>(patches.size());
+    const int patchVis = static_cast<int>(pPane.h / kPopupRowHeight);
+    const bool patchHasScroll = patchTotal > patchVis;
+    const double patchRowW = patchHasScroll ? (pPane.w - kScrollbarWidth - 8.0) : (pPane.w - 6.0);
+    const int activePresetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
+
+    for (int r = 0; r < patchVis; ++r) {
+        const int idx = m_browserPatchScroll + r;
+        if (idx < 0 || idx >= patchTotal) break;
+        const PresetEntry* p = patches[static_cast<size_t>(idx)];
+        const double ry = pPane.y + 2.0 + r * kPopupRowHeight;
+        const bool isSel = (p->index == activePresetIdx);
+        const bool isHov = (r == m_hoverBrowserPatchRow);
+        if (isSel || isHov) {
+            drawRoundedRect(m_cr, pPane.x + 3.0, ry + 1.0, patchRowW, kPopupRowHeight - 2.0, 4.0);
+            if (isSel) cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+            else cairo_set_source_rgb(m_cr, 0.18, 0.22, 0.29);
+            cairo_fill(m_cr);
+        }
+        const std::string pLabel = formatPatchEntry(*p);
+        drawText(m_cr, pLabel.c_str(), pPane.x + 10.0, ry + 3.0, patchRowW - 14.0, "Sans 9.5",
+                 0.94, 0.96, 0.99, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+    }
+
+    if (patchHasScroll) {
+        const double barX = pPane.x + pPane.w - kScrollbarWidth - 3.0;
+        const double barY = pPane.y + 4.0;
+        const double barH = pPane.h - 8.0;
+        const double thumbH = std::max(24.0, barH * (static_cast<double>(patchVis) / patchTotal));
+        const double maxScroll = static_cast<double>(patchTotal - patchVis);
+        const double thumbY = barY + (barH - thumbH) * (m_browserPatchScroll / maxScroll);
+        drawRoundedRect(m_cr, barX, barY, kScrollbarWidth, barH, 6.0);
+        cairo_set_source_rgb(m_cr, 0.06, 0.07, 0.10);
+        cairo_fill(m_cr);
+        drawRoundedRect(m_cr, barX + 2.0, thumbY, kScrollbarWidth - 4.0, thumbH, 5.0);
+        cairo_set_source_rgb(m_cr, m_draggingBrowserPatchScroll ? 0.45 : 0.35,
+                             m_draggingBrowserPatchScroll ? 0.58 : 0.43,
+                             m_draggingBrowserPatchScroll ? 0.78 : 0.56);
+        cairo_fill(m_cr);
+    }
+}
+
 void X11View::drawSidebar(const Sf2Status& status) {
     // Sidebar card background
     drawRoundedRect(m_cr, 12.0, 42.0, 274.0, 444.0, 8.0);
@@ -2036,9 +2497,11 @@ void X11View::drawSidebar(const Sf2Status& status) {
     cairo_set_line_width(m_cr, 1.0);
     cairo_stroke(m_cr);
 
-    drawText(m_cr, "PARTS (MIDI CH 1–16)", 20.0, 48.0, 180.0, "Sans Bold 8.5",
+    drawText(m_cr, "PARTS (CH 1–16)", 20.0, 48.0, 140.0, "Sans Bold 8.5",
              0.62, 0.68, 0.78, 1.0);
-    drawText(m_cr, "VOL", 222.0, 48.0, 56.0, "Sans Bold 8",
+    drawText(m_cr, "VOL", 175.0, 48.0, 50.0, "Sans Bold 8",
+             0.52, 0.58, 0.68, 1.0, PANGO_ALIGN_CENTER);
+    drawText(m_cr, "PAN", 232.0, 48.0, 44.0, "Sans Bold 8",
              0.52, 0.58, 0.68, 1.0, PANGO_ALIGN_CENTER);
 
     bool anySolo = false;
@@ -2120,7 +2583,7 @@ void X11View::drawSidebar(const Sf2Status& status) {
                                        0, static_cast<int>(status.presets.size()) - 1);
             patchName = status.presets[static_cast<size_t>(idx)].name;
         }
-        drawText(m_cr, patchName.c_str(), row.x + 67.0, row.y + 4.0, 117.0, "Sans 8.5",
+        drawText(m_cr, patchName.c_str(), row.x + 67.0, row.y + 4.0, 88.0, "Sans 8.5",
                  isActive ? 0.96 : 0.84, isActive ? 0.98 : 0.88, isActive ? 1.0 : 0.93,
                  audible ? 1.0 : 0.42, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
 
@@ -2146,8 +2609,74 @@ void X11View::drawSidebar(const Sf2Status& status) {
         cairo_arc(m_cr, thumbX, tr.y + tr.h * 0.5, thumbR, 0.0, 2.0 * 3.14159265358979323846);
         cairo_set_source_rgb(m_cr, 0.95, 0.97, 1.0);
         cairo_fill(m_cr);
+
+        // Compact Bipolar Pan Slider
+        const double pan = m_controller ? m_controller->getParamNormalized(makePartParamId(ch, kParamPan)) : kDefaultPanNorm;
+        const Rect pr = partPanTrackRect(ch);
+        drawRoundedRect(m_cr, pr.x, pr.y, pr.w, pr.h, 2.5);
+        cairo_set_source_rgb(m_cr, 0.08, 0.09, 0.12);
+        cairo_fill(m_cr);
+
+        // Center tick
+        const double panMidX = pr.x + pr.w * 0.5;
+        cairo_set_source_rgba(m_cr, 0.50, 0.56, 0.66, 0.55);
+        cairo_rectangle(m_cr, panMidX - 0.5, pr.y - 1.5, 1.0, pr.h + 3.0);
+        cairo_fill(m_cr);
+
+        const double panThumbX = pr.x + pr.w * std::clamp(pan, 0.0, 1.0);
+        const double panFillX = std::min(panMidX, panThumbX);
+        const double panFillW = std::abs(panThumbX - panMidX);
+        if (panFillW > 0.5) {
+            drawRoundedRect(m_cr, panFillX, pr.y, panFillW, pr.h, 2.0);
+            if (audible) {
+                cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+            } else {
+                cairo_set_source_rgb(m_cr, 0.36, 0.42, 0.52);
+            }
+            cairo_fill(m_cr);
+        }
+
+        const double panThumbR = (m_draggingRackPanCh == ch || m_hoverRackPanCh == ch) ? 5.0 : 3.8;
+        cairo_arc(m_cr, panThumbX, pr.y + pr.h * 0.5, panThumbR, 0.0, 2.0 * 3.14159265358979323846);
+        cairo_set_source_rgb(m_cr, 0.95, 0.97, 1.0);
+        cairo_fill(m_cr);
+    }
+
+    // Relative "ALL VOL" encoder at bottom of sidebar
+    drawText(m_cr, "ALL VOL", 20.0, 461.0, 68.0, "Sans Bold 8.5", 0.65, 0.72, 0.82, 1.0);
+    const Rect avr = allVolEncoderRect();
+    drawRoundedRect(m_cr, avr.x, avr.y, avr.w, avr.h, 10.0);
+    cairo_set_source_rgb(m_cr, (m_draggingAllVol || m_hoverAllVol) ? 0.16 : 0.10,
+                         (m_draggingAllVol || m_hoverAllVol) ? 0.19 : 0.12,
+                         (m_draggingAllVol || m_hoverAllVol) ? 0.26 : 0.16);
+    cairo_fill_preserve(m_cr);
+    cairo_set_source_rgb(m_cr, m_draggingAllVol ? 0.231 : 0.25,
+                         m_draggingAllVol ? 0.510 : 0.30,
+                         m_draggingAllVol ? 0.965 : 0.39);
+    cairo_set_line_width(m_cr, 1.0);
+    cairo_stroke(m_cr);
+
+    const double avMidX = avr.x + avr.w * 0.5;
+    if (m_draggingAllVol && std::abs(m_allVolDeltaDisplay) > 0.005) {
+        const double barEnd = std::clamp(avMidX + m_allVolDeltaDisplay * (avr.w * 0.46), avr.x + 3.0, avr.x + avr.w - 3.0);
+        const double bx = std::min(avMidX, barEnd);
+        const double bw = std::abs(barEnd - avMidX);
+        drawRoundedRect(m_cr, bx, avr.y + 3.0, bw, avr.h - 6.0, 4.0);
+        cairo_set_source_rgba(m_cr, 0.231, 0.510, 0.965, 0.45);
+        cairo_fill(m_cr);
+
+        char deltaBuf[24] = {};
+        const int pct = static_cast<int>(std::lround(m_allVolDeltaDisplay * 100.0));
+        std::snprintf(deltaBuf, sizeof(deltaBuf), "◄  %+d%%  ►", pct);
+        drawText(m_cr, deltaBuf, avr.x, avr.y + 3.0, avr.w, "Sans Bold 8",
+                 0.95, 0.97, 1.0, 1.0, PANGO_ALIGN_CENTER);
+    } else {
+        drawText(m_cr, "◄   drag / wheel   ►", avr.x, avr.y + 3.0, avr.w, "Sans 8",
+                 (m_hoverAllVol ? 0.85 : 0.58), (m_hoverAllVol ? 0.90 : 0.65), (m_hoverAllVol ? 0.96 : 0.75),
+                 1.0, PANGO_ALIGN_CENTER);
     }
 }
+
 
 void X11View::draw() {
     if (!m_cr || !m_surface || !m_backCr || !m_backSurface) return;
@@ -2169,8 +2698,8 @@ void X11View::draw() {
     cairo_fill(m_cr);
 
     // Title & subtitle across full top bar
-    drawText(m_cr, "AT SF2 Player  •  MULTI-PART", 14.0, 14.0, 320.0, "Sans Bold 13",
-             0.94, 0.96, 0.98, 1.0);
+    drawText(m_cr, "AT SF2 Player • MULTI-PART", 14.0, 15.0, 264.0, "Sans Bold 11.5",
+             0.94, 0.96, 0.98, 1.0, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
 
     // Top-bar Copy / Paste / Save / Load Part buttons
     {
@@ -2419,6 +2948,29 @@ void X11View::draw() {
                  m_hoverSearchClear ? 1.0 : 0.80, 1.0, PANGO_ALIGN_CENTER);
     }
 
+    // Presets browser button next to search box
+    {
+        const Rect pbtn = presetsButtonRect();
+        const bool canBrowse = hasPresets;
+        drawRoundedRect(m_cr, pbtn.x, pbtn.y, pbtn.w, pbtn.h, 5.0);
+        if (!canBrowse) {
+            cairo_set_source_rgb(m_cr, 0.14, 0.16, 0.21);
+        } else if (m_browserOpen) {
+            cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+        } else {
+            cairo_set_source_rgb(m_cr, m_hoverPresetsBtn ? 0.24 : 0.18,
+                                 m_hoverPresetsBtn ? 0.28 : 0.21,
+                                 m_hoverPresetsBtn ? 0.36 : 0.27);
+        }
+        cairo_fill_preserve(m_cr);
+        cairo_set_source_rgb(m_cr, canBrowse ? 0.27 : 0.20, canBrowse ? 0.33 : 0.23, canBrowse ? 0.42 : 0.29);
+        cairo_set_line_width(m_cr, 1.0);
+        cairo_stroke(m_cr);
+        drawText(m_cr, "Presets", pbtn.x, pbtn.y + 5.0, pbtn.w, "Sans Bold 9",
+                 canBrowse ? 0.94 : 0.45, canBrowse ? 0.96 : 0.50, canBrowse ? 1.0 : 0.58, 1.0,
+                 PANGO_ALIGN_CENTER);
+    }
+
     // Volume, Mod, Reverb & Chorus card
     drawRoundedRect(m_cr, 20.0, 194.0, 460.0, 68.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
@@ -2583,6 +3135,10 @@ void X11View::draw() {
         cairo_new_path(m_cr);
         cairo_restore(m_cr);
         g_object_unref(layout);
+    }
+
+    if (m_browserOpen) {
+        drawSf2Browser(status);
     }
 
     cairo_restore(m_cr); // end main panel translation
@@ -2761,5 +3317,6 @@ void X11View::drawVelocityPanel() {
                  isActive ? 1.0 : 0.84, isActive ? 1.0 : 0.88, isActive ? 1.0 : 0.94, 1.0, PANGO_ALIGN_CENTER);
     }
 }
+
 
 } // namespace SuperSimpleSF2

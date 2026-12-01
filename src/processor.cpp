@@ -216,8 +216,10 @@ tresult PLUGIN_API Processor::setState(IBStream* state) {
         pa.reverbSendNorm.store(pd.reverbSendNorm, std::memory_order_relaxed);
         pa.chorusSendNorm.store(pd.chorusSendNorm, std::memory_order_relaxed);
         pa.insertBus.store(pd.insertBus, std::memory_order_relaxed);
+        pa.panNorm.store(pd.panNorm, std::memory_order_relaxed);
 
         m_synth.setPartVolumeGain(ch, volumeNormToGain(pd.volumeNorm));
+        m_synth.setPartPan(ch, static_cast<float>(pd.panNorm));
         m_synth.setPartMute(ch, pd.muted);
         m_synth.setPartSolo(ch, pd.soloed);
         m_synth.setPartReverbSend(ch, static_cast<float>(pd.reverbSendNorm));
@@ -295,6 +297,7 @@ tresult PLUGIN_API Processor::getState(IBStream* state) {
         pd.reverbSendNorm = pa.reverbSendNorm.load(std::memory_order_relaxed);
         pd.chorusSendNorm = pa.chorusSendNorm.load(std::memory_order_relaxed);
         pd.insertBus = pa.insertBus.load(std::memory_order_relaxed);
+        pd.panNorm = pa.panNorm.load(std::memory_order_relaxed);
     }
 
     {
@@ -468,6 +471,10 @@ void Processor::handleParameterChanges(IParameterChanges* paramChanges) {
                 m_synth.setPartInsertBus(ch, bus);
                 break;
             }
+            case kParamPan:
+                pa.panNorm.store(val, std::memory_order_relaxed);
+                m_synth.setPartPan(ch, static_cast<float>(val));
+                break;
             default:
                 break;
         }
