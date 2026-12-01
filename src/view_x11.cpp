@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -122,9 +124,10 @@ std::vector<const PresetEntry*> collectPatchesInBank(const Sf2Status& status, in
     return patches;
 }
 
-int currentSelectedBank(const Sf2Status& status) {
+int currentSelectedBank(const Sf2Status& status, int channel) {
     if (status.presets.empty()) return 0;
-    const int idx = std::clamp(status.selectedPresetIndex, 0, static_cast<int>(status.presets.size()) - 1);
+    const int rawIdx = status.selectedPresetIndices[static_cast<size_t>(std::clamp(channel, 0, kNumParts - 1))];
+    const int idx = std::clamp(rawIdx, 0, static_cast<int>(status.presets.size()) - 1);
     return status.presets[static_cast<size_t>(idx)].bank;
 }
 
@@ -149,6 +152,8 @@ void formatSliderValue(ParamID id, double norm, char* buf, size_t size) {
         case kParamVolume:
         case kParamModWheel:
         case kParamSustainLevel:
+        case kParamReverbSend:
+        case kParamChorusSend:
             std::snprintf(buf, size, "%.0f%%", norm * 100.0);
             break;
         case kParamCoarseTune: {
@@ -258,6 +263,51 @@ std::string openSf2FileDialogBlocking(const std::string& initialDir) {
             nullptr
         };
         chosen = runDialogCommand(kdialogArgs);
+    }
+    return chosen;
+}
+
+std::string partFileDialogBlocking(bool save, const std::string& defaultName) {
+    std::vector<const char*> zenityArgs = {
+        "zenity",
+        "--file-selection",
+    };
+    if (save) {
+        zenityArgs.push_back("--save");
+        zenityArgs.push_back("--confirm-overwrite");
+        zenityArgs.push_back("--title=Save Part Preset (.sf2part)");
+    } else {
+        zenityArgs.push_back("--title=Load Part Preset (.sf2part)");
+    }
+    zenityArgs.push_back("--file-filter=AT SF2 Part (*.sf2part) | *.sf2part");
+    zenityArgs.push_back("--file-filter=All files | *");
+    std::string filenameArg;
+    if (save && !defaultName.empty()) {
+        filenameArg = "--filename=" + defaultName;
+        zenityArgs.push_back(filenameArg.c_str());
+    }
+    zenityArgs.push_back(nullptr);
+
+    std::string chosen = runDialogCommand(zenityArgs);
+    if (!chosen.empty()) {
+        if (save && chosen.find('.') == std::string::npos) {
+            chosen += ".sf2part";
+        }
+        return chosen;
+    }
+
+    if (access("/usr/bin/zenity", X_OK) != 0) {
+        std::vector<const char*> kdialogArgs = {
+            "kdialog",
+            save ? "--getsavefilename" : "--getopenfilename",
+            save && !defaultName.empty() ? defaultName.c_str() : ".",
+            "*.sf2part |AT SF2 Part (*.sf2part)",
+            nullptr
+        };
+        chosen = runDialogCommand(kdialogArgs);
+        if (save && !chosen.empty() && chosen.find('.') == std::string::npos) {
+            chosen += ".sf2part";
+        }
     }
     return chosen;
 }
@@ -423,7 +473,7 @@ tresult PLUGIN_API X11View::onWheel(float distance) {
         if (m_dropdownMode == DropdownMode::Bank) {
             total = static_cast<int>(collectBanks(status).size());
         } else if (m_dropdownMode == DropdownMode::Patch) {
-            total = static_cast<int>(collectPatchesInBank(status, currentSelectedBank(status)).size());
+            total = static_cast<int>(collectPatchesInBank(status, currentSelectedBank(status, m_activeChannel)).size());
         } else if (m_dropdownMode == DropdownMode::Search) {
             total = static_cast<int>(filterPresetsByQuery(status).size());
         }
@@ -433,13 +483,27 @@ tresult PLUGIN_API X11View::onWheel(float distance) {
         return kResultTrue;
     }
 
+    if (m_hoverRackVolCh >= 0 && m_hoverRackVolCh < kNumParts) {
+        const ParamID pid = makePartParamId(m_hoverRackVolCh, kParamVolume);
+        double cur = m_controller->getParamNormalized(pid);
+        cur = std::clamp(cur + static_cast<double>(distance) * 0.04, 0.0, 1.0);
+        m_controller->beginParamEdit(pid);
+        m_controller->setParamFromView(pid, cur);
+        m_controller->endParamEdit(pid);
+        requestRedraw();
+        return kResultTrue;
+    }
+
+    const int mx = m_lastMouseX - kSidebarWidth;
+    const int my = m_lastMouseY;
+
     int targetIdx = m_hoverSliderIdx;
     if (targetIdx < 0) {
-        if (bankBoxRect().contains(m_lastMouseX, m_lastMouseY)) {
+        if (bankBoxRect().contains(mx, my)) {
             stepBank(distance > 0 ? -1 : 1);
             return kResultTrue;
         }
-        if (patchBoxRect().contains(m_lastMouseX, m_lastMouseY)) {
+        if (patchBoxRect().contains(mx, my)) {
             stepPatch(distance > 0 ? -1 : 1);
             return kResultTrue;
         }
@@ -447,13 +511,14 @@ tresult PLUGIN_API X11View::onWheel(float distance) {
     }
 
     const auto& spec = sliders()[static_cast<size_t>(targetIdx)];
-    double cur = m_controller->getParamNormalized(spec.paramId);
+    const ParamID pid = activeParam(spec.paramId);
+    double cur = m_controller->getParamNormalized(pid);
     const double step = (spec.paramId == kParamCoarseTune) ? (1.0 / 48.0) : 0.04;
     cur = std::clamp(cur + static_cast<double>(distance) * step, 0.0, 1.0);
     ensureAdsrEnabledIfNeeded(spec);
-    m_controller->beginParamEdit(spec.paramId);
-    m_controller->setParamFromView(spec.paramId, cur);
-    m_controller->endParamEdit(spec.paramId);
+    m_controller->beginParamEdit(pid);
+    m_controller->setParamFromView(pid, cur);
+    m_controller->endParamEdit(pid);
     requestRedraw();
     return kResultTrue;
 }
@@ -483,7 +548,7 @@ bool X11View::handleSearchKey(char asciiChar, int virtualKeyCode) {
     if (virtualKeyCode == KEY_RETURN || virtualKeyCode == KEY_ENTER) {
         if (total > 0) {
             const int row = std::clamp(m_selectedSearchRow, 0, total - 1);
-            m_controller->requestSelectPreset(matches[static_cast<size_t>(row)]->index);
+            m_controller->requestSelectPreset(m_activeChannel, matches[static_cast<size_t>(row)]->index);
             m_dropdownMode = DropdownMode::Closed;
             m_searchFocused = false;
             m_needsRedraw.store(true);
@@ -611,15 +676,23 @@ void PLUGIN_API X11View::onTimer() {
 
     if (m_pickerState->hasResult.exchange(false)) {
         std::string chosen;
+        int mode = 0;
         {
             std::lock_guard<std::mutex> lock(m_pickerState->mutex);
             chosen = std::move(m_pickerState->selectedPath);
+            mode = m_pickerState->mode;
         }
         if (!chosen.empty() && m_controller) {
-            m_dropdownMode = DropdownMode::Closed;
-            m_searchFocused = false;
-            m_searchQuery.clear();
-            m_controller->requestLoadSf2(chosen);
+            if (mode == 0) {
+                m_dropdownMode = DropdownMode::Closed;
+                m_searchFocused = false;
+                m_searchQuery.clear();
+                m_controller->requestLoadSf2(chosen);
+            } else if (mode == 1) {
+                savePartPresetToFile(chosen);
+            } else if (mode == 2) {
+                loadPartPresetFromFile(chosen);
+            }
         }
         m_needsRedraw.store(true);
     }
@@ -737,11 +810,11 @@ X11View::Rect X11View::activePopupRect(DropdownMode mode) {
     return {30.0, 180.0, 440.0, kSearchHeaderHeight + h};
 }
 
-X11View::Rect X11View::resetTuneRect()   { return {420.0, 254.0, 48.0, 22.0}; }
-X11View::Rect X11View::portaToggleRect() { return {30.0, 304.0, 80.0, 22.0}; }
-X11View::Rect X11View::portaModeRect()   { return {116.0, 304.0, 64.0, 22.0}; }
-X11View::Rect X11View::resetAdsrRect()   { return {296.0, 350.0, 68.0, 22.0}; }
-X11View::Rect X11View::adsrToggleRect()  { return {372.0, 350.0, 94.0, 22.0}; }
+X11View::Rect X11View::resetTuneRect()   { return {420.0, 282.0, 48.0, 22.0}; }
+X11View::Rect X11View::portaToggleRect() { return {30.0, 332.0, 80.0, 22.0}; }
+X11View::Rect X11View::portaModeRect()   { return {116.0, 332.0, 64.0, 22.0}; }
+X11View::Rect X11View::resetAdsrRect()   { return {296.0, 378.0, 68.0, 22.0}; }
+X11View::Rect X11View::adsrToggleRect()  { return {372.0, 378.0, 94.0, 22.0}; }
 X11View::Rect X11View::velGraphRect()    { return {506.0, 90.0, 160.0, 160.0}; }
 X11View::Rect X11View::resetVelRect()    { return {624.0, 56.0, 46.0, 20.0}; }
 X11View::Rect X11View::velPresetRect(int idx) {
@@ -750,70 +823,89 @@ X11View::Rect X11View::velPresetRect(int idx) {
     return {506.0 + col * 83.0, 354.0 + row * 28.0, 77.0, 22.0};
 }
 
-const std::array<X11View::SliderSpec, 9>& X11View::sliders() {
-    static const std::array<SliderSpec, 9> kSliders = {{
+X11View::Rect X11View::insertBtnRect(int idx) {
+    if (idx == 0) return {506.0, 448.0, 48.0, 22.0};
+    return {558.0 + (idx - 1) * 28.0, 448.0, 25.0, 22.0};
+}
+
+const std::array<X11View::SliderSpec, 11>& X11View::sliders() {
+    static const std::array<SliderSpec, 11> kSliders = {{
         {
             kParamVolume, "Vol", kDefaultVolumeNorm, false, false,
-            {32.0, 205.0, 30.0, 20.0},
-            {64.0, 212.0, 142.0, 6.0},
-            {56.0, 198.0, 158.0, 32.0},
-            {210.0, 205.0, 42.0, 20.0}
+            {32.0, 202.0, 30.0, 20.0},
+            {64.0, 209.0, 142.0, 6.0},
+            {56.0, 196.0, 158.0, 28.0},
+            {210.0, 202.0, 42.0, 20.0}
         },
         {
             kParamModWheel, "Mod", kDefaultModWheelNorm, false, false,
-            {266.0, 205.0, 34.0, 20.0},
-            {304.0, 212.0, 116.0, 6.0},
-            {296.0, 198.0, 132.0, 32.0},
-            {424.0, 205.0, 42.0, 20.0}
+            {266.0, 202.0, 34.0, 20.0},
+            {304.0, 209.0, 116.0, 6.0},
+            {296.0, 196.0, 132.0, 28.0},
+            {424.0, 202.0, 42.0, 20.0}
+        },
+        {
+            kParamReverbSend, "Rev", kDefaultReverbSendNorm, false, false,
+            {32.0, 232.0, 30.0, 20.0},
+            {64.0, 239.0, 142.0, 6.0},
+            {56.0, 226.0, 158.0, 28.0},
+            {210.0, 232.0, 42.0, 20.0}
+        },
+        {
+            kParamChorusSend, "Cho", kDefaultChorusSendNorm, false, false,
+            {266.0, 232.0, 34.0, 20.0},
+            {304.0, 239.0, 116.0, 6.0},
+            {296.0, 226.0, 132.0, 28.0},
+            {424.0, 232.0, 42.0, 20.0}
         },
         {
             kParamCoarseTune, "Coarse", kDefaultCoarseTuneNorm, false, true,
-            {32.0, 255.0, 42.0, 20.0},
-            {74.0, 262.0, 100.0, 6.0},
-            {68.0, 248.0, 112.0, 32.0},
-            {176.0, 255.0, 42.0, 20.0}
+            {32.0, 283.0, 42.0, 20.0},
+            {74.0, 290.0, 100.0, 6.0},
+            {68.0, 276.0, 112.0, 32.0},
+            {176.0, 283.0, 42.0, 20.0}
         },
         {
             kParamFineTune, "Fine", kDefaultFineTuneNorm, false, true,
-            {226.0, 255.0, 30.0, 20.0},
-            {256.0, 262.0, 110.0, 6.0},
-            {250.0, 248.0, 122.0, 32.0},
-            {370.0, 255.0, 44.0, 20.0}
+            {226.0, 283.0, 30.0, 20.0},
+            {256.0, 290.0, 110.0, 6.0},
+            {250.0, 276.0, 122.0, 32.0},
+            {370.0, 283.0, 44.0, 20.0}
         },
         {
             kParamGlideTime, "Glide", kDefaultGlideTimeNorm, false, false,
-            {190.0, 305.0, 34.0, 20.0},
-            {226.0, 312.0, 186.0, 6.0},
-            {218.0, 298.0, 202.0, 32.0},
-            {416.0, 305.0, 52.0, 20.0}
+            {190.0, 333.0, 34.0, 20.0},
+            {226.0, 340.0, 186.0, 6.0},
+            {218.0, 326.0, 202.0, 32.0},
+            {416.0, 333.0, 52.0, 20.0}
         },
         {
             kParamAttack, "A", kDefaultAttackNorm, true, false,
-            {34.0, 384.0, 18.0, 20.0},
-            {54.0, 391.0, 134.0, 6.0},
-            {46.0, 378.0, 150.0, 28.0},
-            {192.0, 384.0, 52.0, 20.0}
+            {34.0, 412.0, 18.0, 20.0},
+            {54.0, 419.0, 134.0, 6.0},
+            {46.0, 406.0, 150.0, 28.0},
+            {192.0, 412.0, 52.0, 20.0}
         },
         {
             kParamDecay, "D", kDefaultDecayNorm, true, false,
-            {262.0, 384.0, 18.0, 20.0},
-            {282.0, 391.0, 134.0, 6.0},
-            {274.0, 378.0, 150.0, 28.0},
-            {420.0, 384.0, 48.0, 20.0}
+            {262.0, 412.0, 18.0, 20.0},
+            {282.0, 419.0, 134.0, 6.0},
+            {274.0, 406.0, 150.0, 28.0},
+            {420.0, 412.0, 48.0, 20.0}
         },
         {
             kParamSustainLevel, "S", kDefaultSustainLevelNorm, true, false,
-            {34.0, 420.0, 18.0, 20.0},
-            {54.0, 427.0, 134.0, 6.0},
-            {46.0, 414.0, 150.0, 28.0},
-            {192.0, 420.0, 52.0, 20.0}
+            {34.0, 448.0, 18.0, 20.0},
+            {54.0, 455.0, 134.0, 6.0},
+            {46.0, 442.0, 150.0, 28.0},
+            {192.0, 448.0, 52.0, 20.0}
         },
         {
             kParamRelease, "R", kDefaultReleaseNorm, true, false,
-            {262.0, 420.0, 18.0, 20.0},
-            {282.0, 427.0, 134.0, 6.0},
-            {274.0, 414.0, 150.0, 28.0},
-            {420.0, 420.0, 48.0, 20.0}
+            {262.0, 448.0, 18.0, 20.0},
+            {282.0, 455.0, 134.0, 6.0},
+            {274.0, 442.0, 150.0, 28.0},
+            {420.0, 448.0, 48.0, 20.0}
         },
     }};
     return kSliders;
@@ -824,18 +916,237 @@ double X11View::sliderValueFromX(const SliderSpec& spec, int x) {
     return std::clamp(t, 0.0, 1.0);
 }
 
+X11View::Rect X11View::partRowRect(int ch) {
+    return {16.0, 68.0 + ch * 24.0, 266.0, 22.0};
+}
+
+X11View::Rect X11View::partMuteRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 25.0, row.y + 2.0, 18.0, 18.0};
+}
+
+X11View::Rect X11View::partSoloRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 45.0, row.y + 2.0, 18.0, 18.0};
+}
+
+X11View::Rect X11View::partVolTrackRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 190.0, row.y + 8.5, 70.0, 5.0};
+}
+
+X11View::Rect X11View::partVolHitRect(int ch) {
+    const Rect row = partRowRect(ch);
+    return {row.x + 186.0, row.y, 78.0, row.h};
+}
+
+X11View::Rect X11View::copyPartRect()  { return {292.0, 10.0, 56.0, 22.0}; }
+X11View::Rect X11View::pastePartRect() { return {354.0, 10.0, 82.0, 22.0}; }
+X11View::Rect X11View::savePartRect()  { return {444.0, 10.0, 74.0, 22.0}; }
+X11View::Rect X11View::loadPartRect()  { return {524.0, 10.0, 74.0, 22.0}; }
+
+void X11View::applyPartValuesToActiveChannel(int presetIndex, const std::array<double, kParamsPerPart>& params) {
+    if (!m_controller) return;
+    m_controller->requestSelectPreset(m_activeChannel, presetIndex);
+    static constexpr ParamID kCopyableParams[] = {
+        kParamVolume, kParamModWheel, kParamReverbSend, kParamChorusSend,
+        kParamAdsrEnabled, kParamAttack, kParamDecay, kParamSustainLevel, kParamRelease,
+        kParamCoarseTune, kParamFineTune,
+        kParamPortamentoEnabled, kParamPortamentoMode, kParamGlideTime,
+        kParamVelP1X, kParamVelP1Y, kParamVelP2X, kParamVelP2Y,
+        kParamInsertBus,
+    };
+    for (ParamID localId : kCopyableParams) {
+        const ParamID dstId = activeParam(localId);
+        const double val = std::clamp(params[static_cast<size_t>(localId)], 0.0, 1.0);
+        m_controller->beginParamEdit(dstId);
+        m_controller->setParamFromView(dstId, val);
+        m_controller->endParamEdit(dstId);
+    }
+    m_needsRedraw.store(true);
+}
+
+void X11View::copyActivePart() {
+    if (!m_controller) return;
+    const Sf2Status status = m_controller->getUiStatus();
+    m_copiedPart.hasData = true;
+    m_copiedPart.sourceChannel = m_activeChannel;
+    m_copiedPart.presetIndex = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
+    for (int i = 0; i < kParamsPerPart; ++i) {
+        m_copiedPart.params[static_cast<size_t>(i)] =
+            m_controller->getParamNormalized(makePartParamId(m_activeChannel, static_cast<ParamID>(i)));
+    }
+    m_needsRedraw.store(true);
+}
+
+void X11View::pasteToActivePart() {
+    if (!m_controller || !m_copiedPart.hasData) return;
+    applyPartValuesToActiveChannel(m_copiedPart.presetIndex, m_copiedPart.params);
+}
+
+bool X11View::savePartPresetToFile(const std::string& path) const {
+    if (!m_controller || path.empty()) return false;
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    const Sf2Status status = m_controller->getUiStatus();
+    const int presetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
+    int bank = -1;
+    int program = -1;
+    std::string presetName;
+    if (presetIdx >= 0 && presetIdx < static_cast<int>(status.presets.size())) {
+        const auto& p = status.presets[static_cast<size_t>(presetIdx)];
+        bank = p.bank;
+        program = p.program;
+        presetName = p.name;
+    }
+
+    auto param = [this](ParamID localId) {
+        return m_controller->getParamNormalized(activeParam(localId));
+    };
+
+    out << "ATSF2Part v1\n";
+    out << "presetIndex=" << presetIdx << "\n";
+    out << "presetBank=" << bank << "\n";
+    out << "presetProgram=" << program << "\n";
+    out << "presetName=" << presetName << "\n";
+    out << "volume=" << param(kParamVolume) << "\n";
+    out << "modWheel=" << param(kParamModWheel) << "\n";
+    out << "reverbSend=" << param(kParamReverbSend) << "\n";
+    out << "chorusSend=" << param(kParamChorusSend) << "\n";
+    out << "adsrEnabled=" << param(kParamAdsrEnabled) << "\n";
+    out << "attack=" << param(kParamAttack) << "\n";
+    out << "decay=" << param(kParamDecay) << "\n";
+    out << "sustain=" << param(kParamSustainLevel) << "\n";
+    out << "release=" << param(kParamRelease) << "\n";
+    out << "coarseTune=" << param(kParamCoarseTune) << "\n";
+    out << "fineTune=" << param(kParamFineTune) << "\n";
+    out << "portaEnabled=" << param(kParamPortamentoEnabled) << "\n";
+    out << "portaMode=" << param(kParamPortamentoMode) << "\n";
+    out << "glideTime=" << param(kParamGlideTime) << "\n";
+    out << "velP1X=" << param(kParamVelP1X) << "\n";
+    out << "velP1Y=" << param(kParamVelP1Y) << "\n";
+    out << "velP2X=" << param(kParamVelP2X) << "\n";
+    out << "velP2Y=" << param(kParamVelP2Y) << "\n";
+    out << "insertBus=" << param(kParamInsertBus) << "\n";
+    return out.good();
+}
+
+bool X11View::loadPartPresetFromFile(const std::string& path) {
+    if (!m_controller || path.empty()) return false;
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+
+    std::string header;
+    if (!std::getline(in, header)) return false;
+    while (!header.empty() && (header.back() == '\r' || header.back() == '\n')) header.pop_back();
+    if (header != "ATSF2Part v1") return false;
+
+    std::array<double, kParamsPerPart> params{};
+    params[kParamVolume] = kDefaultVolumeNorm;
+    params[kParamModWheel] = kDefaultModWheelNorm;
+    params[kParamReverbSend] = kDefaultReverbSendNorm;
+    params[kParamChorusSend] = kDefaultChorusSendNorm;
+    params[kParamAdsrEnabled] = kDefaultAdsrEnabledNorm;
+    params[kParamAttack] = kDefaultAttackNorm;
+    params[kParamDecay] = kDefaultDecayNorm;
+    params[kParamSustainLevel] = kDefaultSustainLevelNorm;
+    params[kParamRelease] = kDefaultReleaseNorm;
+    params[kParamCoarseTune] = kDefaultCoarseTuneNorm;
+    params[kParamFineTune] = kDefaultFineTuneNorm;
+    params[kParamPortamentoEnabled] = kDefaultPortamentoEnabledNorm;
+    params[kParamPortamentoMode] = kDefaultPortamentoModeNorm;
+    params[kParamGlideTime] = kDefaultGlideTimeNorm;
+    params[kParamVelP1X] = kDefaultVelP1X;
+    params[kParamVelP1Y] = kDefaultVelP1Y;
+    params[kParamVelP2X] = kDefaultVelP2X;
+    params[kParamVelP2Y] = kDefaultVelP2Y;
+    params[kParamInsertBus] = kDefaultInsertBusNorm;
+
+    int presetIdx = 0;
+    int bank = -1;
+    int program = -1;
+    std::string presetName;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = line.substr(0, eq);
+        const std::string val = line.substr(eq + 1);
+        auto parseDouble = [&](ParamID id) {
+            try { params[static_cast<size_t>(id)] = std::clamp(std::stod(val), 0.0, 1.0); } catch (...) {}
+        };
+        if (key == "presetIndex") { try { presetIdx = std::max(0, std::stoi(val)); } catch (...) {} }
+        else if (key == "presetBank") { try { bank = std::stoi(val); } catch (...) {} }
+        else if (key == "presetProgram") { try { program = std::stoi(val); } catch (...) {} }
+        else if (key == "presetName") { presetName = val; }
+        else if (key == "volume") parseDouble(kParamVolume);
+        else if (key == "modWheel") parseDouble(kParamModWheel);
+        else if (key == "reverbSend") parseDouble(kParamReverbSend);
+        else if (key == "chorusSend") parseDouble(kParamChorusSend);
+        else if (key == "adsrEnabled") parseDouble(kParamAdsrEnabled);
+        else if (key == "attack") parseDouble(kParamAttack);
+        else if (key == "decay") parseDouble(kParamDecay);
+        else if (key == "sustain") parseDouble(kParamSustainLevel);
+        else if (key == "release") parseDouble(kParamRelease);
+        else if (key == "coarseTune") parseDouble(kParamCoarseTune);
+        else if (key == "fineTune") parseDouble(kParamFineTune);
+        else if (key == "portaEnabled") parseDouble(kParamPortamentoEnabled);
+        else if (key == "portaMode") parseDouble(kParamPortamentoMode);
+        else if (key == "glideTime") parseDouble(kParamGlideTime);
+        else if (key == "velP1X") parseDouble(kParamVelP1X);
+        else if (key == "velP1Y") parseDouble(kParamVelP1Y);
+        else if (key == "velP2X") parseDouble(kParamVelP2X);
+        else if (key == "velP2Y") parseDouble(kParamVelP2Y);
+        else if (key == "insertBus") parseDouble(kParamInsertBus);
+    }
+
+    const Sf2Status status = m_controller->getUiStatus();
+    if (!status.presets.empty() && bank >= 0 && program >= 0 && !presetName.empty()) {
+        for (const auto& entry : status.presets) {
+            if (entry.bank == bank && entry.program == program && entry.name == presetName) {
+                presetIdx = entry.index;
+                break;
+            }
+        }
+    }
+
+    applyPartValuesToActiveChannel(presetIdx, params);
+    return true;
+}
+
+double X11View::rackVolFromX(int x) {
+    const Rect tr = partVolTrackRect(0);
+    return std::clamp((static_cast<double>(x) - tr.x) / tr.w, 0.0, 1.0);
+}
+
+void X11View::selectActiveChannel(int ch) {
+    ch = std::clamp(ch, 0, kNumParts - 1);
+    if (ch == m_activeChannel) return;
+    m_activeChannel = ch;
+    m_dropdownMode = DropdownMode::Closed;
+    m_searchFocused = false;
+    m_hoverPopupRow = -1;
+    m_menuScrollOffset = 0;
+    m_needsRedraw.store(true);
+}
+
 void X11View::ensureAdsrEnabledIfNeeded(const SliderSpec& spec) {
     if (!spec.isAdsr || !m_controller) return;
-    if (m_controller->getParamNormalized(kParamAdsrEnabled) < 0.5) {
-        m_controller->beginParamEdit(kParamAdsrEnabled);
-        m_controller->setParamFromView(kParamAdsrEnabled, 1.0);
-        m_controller->endParamEdit(kParamAdsrEnabled);
+    const ParamID adsrId = activeParam(kParamAdsrEnabled);
+    if (m_controller->getParamNormalized(adsrId) < 0.5) {
+        m_controller->beginParamEdit(adsrId);
+        m_controller->setParamFromView(adsrId, 1.0);
+        m_controller->endParamEdit(adsrId);
     }
 }
 
 void X11View::resetTuning() {
     if (!m_controller) return;
-    auto resetOne = [this](ParamID id, double defVal) {
+    auto resetOne = [this](ParamID localId, double defVal) {
+        const ParamID id = activeParam(localId);
         m_controller->beginParamEdit(id);
         m_controller->setParamFromView(id, defVal);
         m_controller->endParamEdit(id);
@@ -847,7 +1158,8 @@ void X11View::resetTuning() {
 
 void X11View::resetEnvelope() {
     if (!m_controller) return;
-    auto resetOne = [this](ParamID id, double defVal) {
+    auto resetOne = [this](ParamID localId, double defVal) {
+        const ParamID id = activeParam(localId);
         m_controller->beginParamEdit(id);
         m_controller->setParamFromView(id, defVal);
         m_controller->endParamEdit(id);
@@ -861,7 +1173,8 @@ void X11View::resetEnvelope() {
 
 void X11View::setVelocityPoints(double x1, double y1, double x2, double y2) {
     if (!m_controller) return;
-    auto setOne = [this](ParamID id, double v) {
+    auto setOne = [this](ParamID localId, double v) {
+        const ParamID id = activeParam(localId);
         m_controller->beginParamEdit(id);
         m_controller->setParamFromView(id, std::clamp(v, 0.0, 1.0));
         m_controller->endParamEdit(id);
@@ -881,7 +1194,7 @@ void X11View::stepBank(int delta) {
     const std::vector<int> banks = collectBanks(status);
     if (banks.empty()) return;
 
-    const int curBank = currentSelectedBank(status);
+    const int curBank = currentSelectedBank(status, m_activeChannel);
     auto it = std::find(banks.begin(), banks.end(), curBank);
     int pos = (it != banks.end()) ? static_cast<int>(it - banks.begin()) : 0;
     pos = (pos + delta) % static_cast<int>(banks.size());
@@ -889,7 +1202,7 @@ void X11View::stepBank(int delta) {
 
     const auto patches = collectPatchesInBank(status, banks[static_cast<size_t>(pos)]);
     if (!patches.empty()) {
-        m_controller->requestSelectPreset(patches[0]->index);
+        m_controller->requestSelectPreset(m_activeChannel, patches[0]->index);
     }
 }
 
@@ -898,20 +1211,21 @@ void X11View::stepPatch(int delta) {
     const Sf2Status status = m_controller->getUiStatus();
     if (!status.loaded || status.presets.empty()) return;
 
-    const int curBank = currentSelectedBank(status);
+    const int curBank = currentSelectedBank(status, m_activeChannel);
     const auto patches = collectPatchesInBank(status, curBank);
     if (patches.empty()) return;
 
+    const int activePresetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
     int pos = 0;
     for (int i = 0; i < static_cast<int>(patches.size()); ++i) {
-        if (patches[static_cast<size_t>(i)]->index == status.selectedPresetIndex) {
+        if (patches[static_cast<size_t>(i)]->index == activePresetIdx) {
             pos = i;
             break;
         }
     }
     pos = (pos + delta) % static_cast<int>(patches.size());
     if (pos < 0) pos += static_cast<int>(patches.size());
-    m_controller->requestSelectPreset(patches[static_cast<size_t>(pos)]->index);
+    m_controller->requestSelectPreset(m_activeChannel, patches[static_cast<size_t>(pos)]->index);
 }
 
 void X11View::updateScrollFromMouseY(int y, int totalItems) {
@@ -939,8 +1253,77 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
     }
     if (button != Button1) return;
 
+    if (copyPartRect().contains(x, y)) {
+        copyActivePart();
+        return;
+    }
+    if (m_copiedPart.hasData && pastePartRect().contains(x, y)) {
+        pasteToActivePart();
+        return;
+    }
+    if (savePartRect().contains(x, y)) {
+        launchSavePartDialog();
+        return;
+    }
+    if (loadPartRect().contains(x, y)) {
+        launchLoadPartDialog();
+        return;
+    }
+
+    // Left sidebar: 16-part rack (Mute, Solo, Volume slider, Row select)
+    if (x < kSidebarWidth && m_controller) {
+        if (m_dropdownMode != DropdownMode::Closed) {
+            m_dropdownMode = DropdownMode::Closed;
+            m_searchFocused = false;
+            m_hoverPopupRow = -1;
+        }
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            if (partMuteRect(ch).contains(x, y)) {
+                const ParamID pid = makePartParamId(ch, kParamMute);
+                const double next = (m_controller->getParamNormalized(pid) >= 0.5) ? 0.0 : 1.0;
+                m_controller->beginParamEdit(pid);
+                m_controller->setParamFromView(pid, next);
+                m_controller->endParamEdit(pid);
+                m_needsRedraw.store(true);
+                return;
+            }
+            if (partSoloRect(ch).contains(x, y)) {
+                const ParamID pid = makePartParamId(ch, kParamSolo);
+                const double next = (m_controller->getParamNormalized(pid) >= 0.5) ? 0.0 : 1.0;
+                m_controller->beginParamEdit(pid);
+                m_controller->setParamFromView(pid, next);
+                m_controller->endParamEdit(pid);
+                m_needsRedraw.store(true);
+                return;
+            }
+            if (partVolHitRect(ch).contains(x, y)) {
+                const bool isDoubleClick = (timeMs - m_lastClickTime) < 300;
+                m_lastClickTime = timeMs;
+                const ParamID pid = makePartParamId(ch, kParamVolume);
+                m_draggingRackVolCh = ch;
+                m_controller->beginParamEdit(pid);
+                const double val = isDoubleClick ? kDefaultVolumeNorm : rackVolFromX(x);
+                m_controller->setParamFromView(pid, val);
+                if (isDoubleClick) {
+                    m_draggingRackVolCh = -1;
+                    m_controller->endParamEdit(pid);
+                }
+                m_needsRedraw.store(true);
+                return;
+            }
+            if (partRowRect(ch).contains(x, y)) {
+                selectActiveChannel(ch);
+                return;
+            }
+        }
+        m_needsRedraw.store(true);
+        return;
+    }
+
+    const int mx = x - kSidebarWidth;
+
     // Handle Search Clear button first
-    if (!m_searchQuery.empty() && searchClearRect().contains(x, y)) {
+    if (!m_searchQuery.empty() && searchClearRect().contains(mx, y)) {
         m_searchQuery.clear();
         m_menuScrollOffset = 0;
         m_selectedSearchRow = 0;
@@ -949,7 +1332,7 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
     }
 
     // Handle clicking inside Search Box
-    if (searchBoxRect().contains(x, y) && m_controller) {
+    if (searchBoxRect().contains(mx, y) && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
         if (status.loaded && !status.presets.empty()) {
             m_searchFocused = true;
@@ -965,7 +1348,7 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
     if (m_dropdownMode != DropdownMode::Closed && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
         const std::vector<int> banks = collectBanks(status);
-        const int curBank = currentSelectedBank(status);
+        const int curBank = currentSelectedBank(status, m_activeChannel);
         const auto patches = collectPatchesInBank(status, curBank);
         const auto searchMatches = (m_dropdownMode == DropdownMode::Search)
                                        ? filterPresetsByQuery(status)
@@ -982,9 +1365,9 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
         const double actualH = headerH + std::max(1, visible) * kPopupRowHeight + 4.0;
         const Rect actualPopup{popup.x, popup.y, popup.w, actualH};
 
-        if (actualPopup.contains(x, y)) {
+        if (actualPopup.contains(mx, y)) {
             const bool hasScrollbar = total > kPopupMaxVisibleRows;
-            if (hasScrollbar && x >= (popup.x + popup.w - kScrollbarWidth - 4.0) &&
+            if (hasScrollbar && mx >= (popup.x + popup.w - kScrollbarWidth - 4.0) &&
                 y >= (popup.y + headerH)) {
                 m_draggingScrollbar = true;
                 updateScrollFromMouseY(y, total);
@@ -1003,7 +1386,7 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
                         m_lastSearchClickRow = itemIdx;
                         m_lastSearchClickTime = timeMs;
                         if (isDoubleClick && itemIdx < static_cast<int>(searchMatches.size())) {
-                            m_controller->requestSelectPreset(searchMatches[static_cast<size_t>(itemIdx)]->index);
+                            m_controller->requestSelectPreset(m_activeChannel, searchMatches[static_cast<size_t>(itemIdx)]->index);
                             m_dropdownMode = DropdownMode::Closed;
                             m_searchFocused = false;
                             m_hoverPopupRow = -1;
@@ -1015,10 +1398,10 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
                     if (m_dropdownMode == DropdownMode::Bank && itemIdx < static_cast<int>(banks.size())) {
                         const auto bankPatches = collectPatchesInBank(status, banks[static_cast<size_t>(itemIdx)]);
                         if (!bankPatches.empty()) {
-                            m_controller->requestSelectPreset(bankPatches[0]->index);
+                            m_controller->requestSelectPreset(m_activeChannel, bankPatches[0]->index);
                         }
                     } else if (m_dropdownMode == DropdownMode::Patch && itemIdx < static_cast<int>(patches.size())) {
-                        m_controller->requestSelectPreset(patches[static_cast<size_t>(itemIdx)]->index);
+                        m_controller->requestSelectPreset(m_activeChannel, patches[static_cast<size_t>(itemIdx)]->index);
                     }
                     m_dropdownMode = DropdownMode::Closed;
                     m_hoverPopupRow = -1;
@@ -1033,31 +1416,31 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
         m_searchFocused = false;
         m_hoverPopupRow = -1;
         m_needsRedraw.store(true);
-        if ((prevMode == DropdownMode::Bank && bankBoxRect().contains(x, y)) ||
-            (prevMode == DropdownMode::Patch && patchBoxRect().contains(x, y))) {
+        if ((prevMode == DropdownMode::Bank && bankBoxRect().contains(mx, y)) ||
+            (prevMode == DropdownMode::Patch && patchBoxRect().contains(mx, y))) {
             return;
         }
     } else {
         m_searchFocused = false;
     }
 
-    if (loadButtonRect().contains(x, y)) {
+    if (loadButtonRect().contains(mx, y)) {
         m_pressedButton = true;
         m_needsRedraw.store(true);
         return;
     }
 
-    if (prevBankRect().contains(x, y)) { stepBank(-1); return; }
-    if (nextBankRect().contains(x, y)) { stepBank(1); return; }
-    if (prevPatchRect().contains(x, y)) { stepPatch(-1); return; }
-    if (nextPatchRect().contains(x, y)) { stepPatch(1); return; }
+    if (prevBankRect().contains(mx, y)) { stepBank(-1); return; }
+    if (nextBankRect().contains(mx, y)) { stepBank(1); return; }
+    if (prevPatchRect().contains(mx, y)) { stepPatch(-1); return; }
+    if (nextPatchRect().contains(mx, y)) { stepPatch(1); return; }
 
-    if (bankBoxRect().contains(x, y) && m_controller) {
+    if (bankBoxRect().contains(mx, y) && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
         if (status.loaded && !status.presets.empty()) {
             m_dropdownMode = DropdownMode::Bank;
             const auto banks = collectBanks(status);
-            const int curBank = currentSelectedBank(status);
+            const int curBank = currentSelectedBank(status, m_activeChannel);
             auto it = std::find(banks.begin(), banks.end(), curBank);
             const int pos = (it != banks.end()) ? static_cast<int>(it - banks.begin()) : 0;
             const int maxScroll = std::max(0, static_cast<int>(banks.size()) - kPopupMaxVisibleRows);
@@ -1067,14 +1450,15 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
         return;
     }
 
-    if (patchBoxRect().contains(x, y) && m_controller) {
+    if (patchBoxRect().contains(mx, y) && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
         if (status.loaded && !status.presets.empty()) {
             m_dropdownMode = DropdownMode::Patch;
-            const auto patches = collectPatchesInBank(status, currentSelectedBank(status));
+            const auto patches = collectPatchesInBank(status, currentSelectedBank(status, m_activeChannel));
+            const int activePresetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
             int pos = 0;
             for (int i = 0; i < static_cast<int>(patches.size()); ++i) {
-                if (patches[static_cast<size_t>(i)]->index == status.selectedPresetIndex) {
+                if (patches[static_cast<size_t>(i)]->index == activePresetIdx) {
                     pos = i;
                     break;
                 }
@@ -1086,53 +1470,56 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
         return;
     }
 
-    if (resetTuneRect().contains(x, y)) {
+    if (resetTuneRect().contains(mx, y)) {
         resetTuning();
         return;
     }
 
-    if (portaToggleRect().contains(x, y) && m_controller) {
-        const double cur = m_controller->getParamNormalized(kParamPortamentoEnabled);
+    if (portaToggleRect().contains(mx, y) && m_controller) {
+        const ParamID pid = activeParam(kParamPortamentoEnabled);
+        const double cur = m_controller->getParamNormalized(pid);
         const double next = (cur >= 0.5) ? 0.0 : 1.0;
-        m_controller->beginParamEdit(kParamPortamentoEnabled);
-        m_controller->setParamFromView(kParamPortamentoEnabled, next);
-        m_controller->endParamEdit(kParamPortamentoEnabled);
+        m_controller->beginParamEdit(pid);
+        m_controller->setParamFromView(pid, next);
+        m_controller->endParamEdit(pid);
         m_needsRedraw.store(true);
         return;
     }
 
-    if (portaModeRect().contains(x, y) && m_controller) {
-        const double cur = m_controller->getParamNormalized(kParamPortamentoMode);
+    if (portaModeRect().contains(mx, y) && m_controller) {
+        const ParamID pid = activeParam(kParamPortamentoMode);
+        const double cur = m_controller->getParamNormalized(pid);
         const double next = (cur >= 0.5) ? 0.0 : 1.0;
-        m_controller->beginParamEdit(kParamPortamentoMode);
-        m_controller->setParamFromView(kParamPortamentoMode, next);
-        m_controller->endParamEdit(kParamPortamentoMode);
+        m_controller->beginParamEdit(pid);
+        m_controller->setParamFromView(pid, next);
+        m_controller->endParamEdit(pid);
         m_needsRedraw.store(true);
         return;
     }
 
-    if (resetAdsrRect().contains(x, y)) {
+    if (resetAdsrRect().contains(mx, y)) {
         resetEnvelope();
         return;
     }
 
-    if (adsrToggleRect().contains(x, y) && m_controller) {
-        const double cur = m_controller->getParamNormalized(kParamAdsrEnabled);
+    if (adsrToggleRect().contains(mx, y) && m_controller) {
+        const ParamID pid = activeParam(kParamAdsrEnabled);
+        const double cur = m_controller->getParamNormalized(pid);
         const double next = (cur >= 0.5) ? 0.0 : 1.0;
-        m_controller->beginParamEdit(kParamAdsrEnabled);
-        m_controller->setParamFromView(kParamAdsrEnabled, next);
-        m_controller->endParamEdit(kParamAdsrEnabled);
+        m_controller->beginParamEdit(pid);
+        m_controller->setParamFromView(pid, next);
+        m_controller->endParamEdit(pid);
         m_needsRedraw.store(true);
         return;
     }
 
-    if (resetVelRect().contains(x, y)) {
+    if (resetVelRect().contains(mx, y)) {
         setVelocityPoints(kDefaultVelP1X, kDefaultVelP1Y, kDefaultVelP2X, kDefaultVelP2Y);
         return;
     }
 
     for (int p = 0; p < 4; ++p) {
-        if (velPresetRect(p).contains(x, y)) {
+        if (velPresetRect(p).contains(mx, y)) {
             if (p == 0) setVelocityPoints(0.33, 0.33, 0.67, 0.67);      // Linear
             else if (p == 1) setVelocityPoints(0.42, 0.14, 0.78, 0.48); // Soft
             else if (p == 2) setVelocityPoints(0.22, 0.52, 0.58, 0.86); // Hard
@@ -1141,25 +1528,35 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
         }
     }
 
+    for (int b = 0; b <= kNumInsertBuses; ++b) {
+        if (insertBtnRect(b).contains(mx, y) && m_controller) {
+            const ParamID pid = activeParam(kParamInsertBus);
+            m_controller->beginParamEdit(pid);
+            m_controller->setParamFromView(pid, insertBusToNorm(b));
+            m_controller->endParamEdit(pid);
+            m_needsRedraw.store(true);
+            return;
+        }
+    }
+
     const Rect vg = velGraphRect();
     const Rect vgHit{vg.x - 10.0, vg.y - 10.0, vg.w + 20.0, vg.h + 20.0};
-    if (vgHit.contains(x, y) && m_controller) {
-        const double p1x = m_controller->getParamNormalized(kParamVelP1X);
-        const double p1y = m_controller->getParamNormalized(kParamVelP1Y);
-        const double p2x = m_controller->getParamNormalized(kParamVelP2X);
-        const double p2y = m_controller->getParamNormalized(kParamVelP2Y);
+    if (vgHit.contains(mx, y) && m_controller) {
+        const double p1x = m_controller->getParamNormalized(activeParam(kParamVelP1X));
+        const double p1y = m_controller->getParamNormalized(activeParam(kParamVelP1Y));
+        const double p2x = m_controller->getParamNormalized(activeParam(kParamVelP2X));
+        const double p2y = m_controller->getParamNormalized(activeParam(kParamVelP2Y));
 
         const double sx1 = vg.x + p1x * vg.w;
         const double sy1 = vg.y + (1.0 - p1y) * vg.h;
         const double sx2 = vg.x + p2x * vg.w;
         const double sy2 = vg.y + (1.0 - p2y) * vg.h;
 
-        const double d1 = std::hypot(x - sx1, y - sy1);
-        const double d2 = std::hypot(x - sx2, y - sy2);
+        const double d1 = std::hypot(mx - sx1, y - sy1);
+        const double d2 = std::hypot(mx - sx2, y - sy2);
         int chosenPt = (d1 <= d2) ? 0 : 1;
         if (std::min(d1, d2) > 16.0) {
-            // Clicked elsewhere on graph: pick closest horizontally
-            const double gx = std::clamp((x - vg.x) / vg.w, 0.0, 1.0);
+            const double gx = std::clamp((mx - vg.x) / vg.w, 0.0, 1.0);
             chosenPt = (std::abs(gx - p1x) <= std::abs(gx - p2x)) ? 0 : 1;
         }
 
@@ -1172,11 +1569,11 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
 
         m_draggingVelPoint = chosenPt;
         if (chosenPt == 0) {
-            m_controller->beginParamEdit(kParamVelP1X);
-            m_controller->beginParamEdit(kParamVelP1Y);
+            m_controller->beginParamEdit(activeParam(kParamVelP1X));
+            m_controller->beginParamEdit(activeParam(kParamVelP1Y));
         } else {
-            m_controller->beginParamEdit(kParamVelP2X);
-            m_controller->beginParamEdit(kParamVelP2Y);
+            m_controller->beginParamEdit(activeParam(kParamVelP2X));
+            m_controller->beginParamEdit(activeParam(kParamVelP2Y));
         }
         m_needsRedraw.store(true);
         return;
@@ -1185,17 +1582,18 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
     const auto& allSliders = sliders();
     for (int i = 0; i < static_cast<int>(allSliders.size()); ++i) {
         const auto& spec = allSliders[static_cast<size_t>(i)];
-        if (spec.hitRect.contains(x, y) && m_controller) {
+        if (spec.hitRect.contains(mx, y) && m_controller) {
             const bool isDoubleClick = (timeMs - m_lastClickTime) < 300;
             m_lastClickTime = timeMs;
             ensureAdsrEnabledIfNeeded(spec);
             m_draggingSliderIdx = i;
-            m_controller->beginParamEdit(spec.paramId);
-            const double val = isDoubleClick ? spec.defaultValue : sliderValueFromX(spec, x);
-            m_controller->setParamFromView(spec.paramId, val);
+            const ParamID pid = activeParam(spec.paramId);
+            m_controller->beginParamEdit(pid);
+            const double val = isDoubleClick ? spec.defaultValue : sliderValueFromX(spec, mx);
+            m_controller->setParamFromView(pid, val);
             if (isDoubleClick) {
                 m_draggingSliderIdx = -1;
-                m_controller->endParamEdit(spec.paramId);
+                m_controller->endParamEdit(pid);
             }
             m_needsRedraw.store(true);
             return;
@@ -1206,14 +1604,25 @@ void X11View::handleButtonPress(int x, int y, unsigned int button, unsigned long
 void X11View::handleButtonRelease(int x, int y, unsigned int button) {
     if (button != Button1) return;
 
+    if (m_draggingRackVolCh >= 0) {
+        const int ch = m_draggingRackVolCh;
+        m_draggingRackVolCh = -1;
+        if (m_controller) {
+            m_controller->endParamEdit(makePartParamId(ch, kParamVolume));
+        }
+        m_needsRedraw.store(true);
+    }
+
     if (m_draggingScrollbar) {
         m_draggingScrollbar = false;
         m_needsRedraw.store(true);
     }
 
+    const int mx = x - kSidebarWidth;
+
     if (m_pressedButton) {
         m_pressedButton = false;
-        if (loadButtonRect().contains(x, y)) {
+        if (loadButtonRect().contains(mx, y)) {
             launchFilePicker();
         }
         m_needsRedraw.store(true);
@@ -1223,7 +1632,7 @@ void X11View::handleButtonRelease(int x, int y, unsigned int button) {
         const auto& spec = sliders()[static_cast<size_t>(m_draggingSliderIdx)];
         m_draggingSliderIdx = -1;
         if (m_controller) {
-            m_controller->endParamEdit(spec.paramId);
+            m_controller->endParamEdit(activeParam(spec.paramId));
         }
         m_needsRedraw.store(true);
     }
@@ -1233,11 +1642,11 @@ void X11View::handleButtonRelease(int x, int y, unsigned int button) {
         m_draggingVelPoint = -1;
         if (m_controller) {
             if (pt == 0) {
-                m_controller->endParamEdit(kParamVelP1X);
-                m_controller->endParamEdit(kParamVelP1Y);
+                m_controller->endParamEdit(activeParam(kParamVelP1X));
+                m_controller->endParamEdit(activeParam(kParamVelP1Y));
             } else {
-                m_controller->endParamEdit(kParamVelP2X);
-                m_controller->endParamEdit(kParamVelP2Y);
+                m_controller->endParamEdit(activeParam(kParamVelP2X));
+                m_controller->endParamEdit(activeParam(kParamVelP2Y));
             }
         }
         m_needsRedraw.store(true);
@@ -1245,11 +1654,20 @@ void X11View::handleButtonRelease(int x, int y, unsigned int button) {
 }
 
 void X11View::handleMotion(int x, int y) {
+    if (m_draggingRackVolCh >= 0 && m_controller) {
+        const ParamID pid = makePartParamId(m_draggingRackVolCh, kParamVolume);
+        m_controller->setParamFromView(pid, rackVolFromX(x));
+        m_needsRedraw.store(true);
+        return;
+    }
+
+    const int mx = x - kSidebarWidth;
+
     if (m_draggingScrollbar && m_dropdownMode != DropdownMode::Closed && m_controller) {
         const Sf2Status status = m_controller->getUiStatus();
         int total = 0;
         if (m_dropdownMode == DropdownMode::Bank) total = static_cast<int>(collectBanks(status).size());
-        else if (m_dropdownMode == DropdownMode::Patch) total = static_cast<int>(collectPatchesInBank(status, currentSelectedBank(status)).size());
+        else if (m_dropdownMode == DropdownMode::Patch) total = static_cast<int>(collectPatchesInBank(status, currentSelectedBank(status, m_activeChannel)).size());
         else total = static_cast<int>(filterPresetsByQuery(status).size());
         updateScrollFromMouseY(y, total);
         m_needsRedraw.store(true);
@@ -1258,31 +1676,44 @@ void X11View::handleMotion(int x, int y) {
 
     if (m_draggingSliderIdx >= 0 && m_controller) {
         const auto& spec = sliders()[static_cast<size_t>(m_draggingSliderIdx)];
-        m_controller->setParamFromView(spec.paramId, sliderValueFromX(spec, x));
+        m_controller->setParamFromView(activeParam(spec.paramId), sliderValueFromX(spec, mx));
         m_needsRedraw.store(true);
         return;
     }
 
     if (m_draggingVelPoint >= 0 && m_controller) {
         const Rect vg = velGraphRect();
-        double nx = std::clamp((static_cast<double>(x) - vg.x) / vg.w, 0.0, 1.0);
+        double nx = std::clamp((static_cast<double>(mx) - vg.x) / vg.w, 0.0, 1.0);
         double ny = std::clamp(1.0 - (static_cast<double>(y) - vg.y) / vg.h, 0.0, 1.0);
 
         if (m_draggingVelPoint == 0) {
-            const double p2x = m_controller->getParamNormalized(kParamVelP2X);
+            const double p2x = m_controller->getParamNormalized(activeParam(kParamVelP2X));
             if (nx < 0.015) nx = 0.0;
             nx = std::min(nx, std::max(0.0, p2x - 0.02));
-            m_controller->setParamFromView(kParamVelP1X, nx);
-            m_controller->setParamFromView(kParamVelP1Y, ny);
+            m_controller->setParamFromView(activeParam(kParamVelP1X), nx);
+            m_controller->setParamFromView(activeParam(kParamVelP1Y), ny);
         } else {
-            const double p1x = m_controller->getParamNormalized(kParamVelP1X);
+            const double p1x = m_controller->getParamNormalized(activeParam(kParamVelP1X));
             if (nx > 0.985) nx = 1.0;
             nx = std::max(nx, std::min(1.0, p1x + 0.02));
-            m_controller->setParamFromView(kParamVelP2X, nx);
-            m_controller->setParamFromView(kParamVelP2Y, ny);
+            m_controller->setParamFromView(activeParam(kParamVelP2X), nx);
+            m_controller->setParamFromView(activeParam(kParamVelP2Y), ny);
         }
         m_needsRedraw.store(true);
         return;
+    }
+
+    int nextPartRow = -1;
+    int nextMuteCh = -1;
+    int nextSoloCh = -1;
+    int nextRackVolCh = -1;
+    if (x < kSidebarWidth) {
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            if (partMuteRect(ch).contains(x, y)) { nextMuteCh = ch; break; }
+            if (partSoloRect(ch).contains(x, y)) { nextSoloCh = ch; break; }
+            if (partVolHitRect(ch).contains(x, y)) { nextRackVolCh = ch; break; }
+            if (partRowRect(ch).contains(x, y)) { nextPartRow = ch; break; }
+        }
     }
 
     int nextPopupRow = -1;
@@ -1290,8 +1721,8 @@ void X11View::handleMotion(int x, int y) {
     if (m_dropdownMode != DropdownMode::Closed) {
         const Rect popup = activePopupRect(m_dropdownMode);
         const double headerH = (m_dropdownMode == DropdownMode::Search) ? kSearchHeaderHeight : 0.0;
-        if (popup.contains(x, y) && y >= (popup.y + headerH)) {
-            if (x >= (popup.x + popup.w - kScrollbarWidth - 4.0)) {
+        if (popup.contains(mx, y) && y >= (popup.y + headerH)) {
+            if (mx >= (popup.x + popup.w - kScrollbarWidth - 4.0)) {
                 nextHoverScroll = true;
             } else {
                 nextPopupRow = static_cast<int>((static_cast<double>(y) - (popup.y + headerH + 2.0)) / kPopupRowHeight);
@@ -1300,41 +1731,52 @@ void X11View::handleMotion(int x, int y) {
     }
 
     const bool menuOpen = (m_dropdownMode != DropdownMode::Closed);
-    const bool hoverBtn = !menuOpen && loadButtonRect().contains(x, y);
-    const bool hoverPath = !menuOpen && pathLineRect().contains(x, y);
-    const bool hoverPB = !menuOpen && prevBankRect().contains(x, y);
-    const bool hoverNB = !menuOpen && nextBankRect().contains(x, y);
-    const bool hoverBB = bankBoxRect().contains(x, y);
-    const bool hoverPP = !menuOpen && prevPatchRect().contains(x, y);
-    const bool hoverNP = !menuOpen && nextPatchRect().contains(x, y);
-    const bool hoverPaB = patchBoxRect().contains(x, y);
-    const bool hoverSrch = searchBoxRect().contains(x, y);
-    const bool hoverClr = !m_searchQuery.empty() && searchClearRect().contains(x, y);
-    const bool hoverRstTune = !menuOpen && resetTuneRect().contains(x, y);
-    const bool hoverPortaTog = !menuOpen && portaToggleRect().contains(x, y);
-    const bool hoverPortaMode = !menuOpen && portaModeRect().contains(x, y);
-    const bool hoverRstAdsr = !menuOpen && resetAdsrRect().contains(x, y);
-    const bool hoverAdsr = !menuOpen && adsrToggleRect().contains(x, y);
-    const bool hoverRstVel = !menuOpen && resetVelRect().contains(x, y);
+    const bool hoverCopy = !menuOpen && copyPartRect().contains(x, y);
+    const bool hoverPaste = !menuOpen && m_copiedPart.hasData && pastePartRect().contains(x, y);
+    const bool hoverSavePart = !menuOpen && savePartRect().contains(x, y);
+    const bool hoverLoadPart = !menuOpen && loadPartRect().contains(x, y);
+    const bool hoverBtn = !menuOpen && loadButtonRect().contains(mx, y);
+    const bool hoverPath = !menuOpen && pathLineRect().contains(mx, y);
+    const bool hoverPB = !menuOpen && prevBankRect().contains(mx, y);
+    const bool hoverNB = !menuOpen && nextBankRect().contains(mx, y);
+    const bool hoverBB = bankBoxRect().contains(mx, y);
+    const bool hoverPP = !menuOpen && prevPatchRect().contains(mx, y);
+    const bool hoverNP = !menuOpen && nextPatchRect().contains(mx, y);
+    const bool hoverPaB = patchBoxRect().contains(mx, y);
+    const bool hoverSrch = searchBoxRect().contains(mx, y);
+    const bool hoverClr = !m_searchQuery.empty() && searchClearRect().contains(mx, y);
+    const bool hoverRstTune = !menuOpen && resetTuneRect().contains(mx, y);
+    const bool hoverPortaTog = !menuOpen && portaToggleRect().contains(mx, y);
+    const bool hoverPortaMode = !menuOpen && portaModeRect().contains(mx, y);
+    const bool hoverRstAdsr = !menuOpen && resetAdsrRect().contains(mx, y);
+    const bool hoverAdsr = !menuOpen && adsrToggleRect().contains(mx, y);
+    const bool hoverRstVel = !menuOpen && resetVelRect().contains(mx, y);
 
     int nextVelPresetHover = -1;
+    int nextInsertBtnHover = -1;
     int nextVelPtHover = -1;
     if (!menuOpen) {
         for (int p = 0; p < 4; ++p) {
-            if (velPresetRect(p).contains(x, y)) {
+            if (velPresetRect(p).contains(mx, y)) {
                 nextVelPresetHover = p;
+                break;
+            }
+        }
+        for (int b = 0; b <= kNumInsertBuses; ++b) {
+            if (insertBtnRect(b).contains(mx, y)) {
+                nextInsertBtnHover = b;
                 break;
             }
         }
         const Rect vg = velGraphRect();
         const Rect vgHit{vg.x - 10.0, vg.y - 10.0, vg.w + 20.0, vg.h + 20.0};
-        if (vgHit.contains(x, y) && m_controller) {
-            const double sx1 = vg.x + m_controller->getParamNormalized(kParamVelP1X) * vg.w;
-            const double sy1 = vg.y + (1.0 - m_controller->getParamNormalized(kParamVelP1Y)) * vg.h;
-            const double sx2 = vg.x + m_controller->getParamNormalized(kParamVelP2X) * vg.w;
-            const double sy2 = vg.y + (1.0 - m_controller->getParamNormalized(kParamVelP2Y)) * vg.h;
-            if (std::hypot(x - sx1, y - sy1) <= 13.0) nextVelPtHover = 0;
-            else if (std::hypot(x - sx2, y - sy2) <= 13.0) nextVelPtHover = 1;
+        if (vgHit.contains(mx, y) && m_controller) {
+            const double sx1 = vg.x + m_controller->getParamNormalized(activeParam(kParamVelP1X)) * vg.w;
+            const double sy1 = vg.y + (1.0 - m_controller->getParamNormalized(activeParam(kParamVelP1Y))) * vg.h;
+            const double sx2 = vg.x + m_controller->getParamNormalized(activeParam(kParamVelP2X)) * vg.w;
+            const double sy2 = vg.y + (1.0 - m_controller->getParamNormalized(activeParam(kParamVelP2Y))) * vg.h;
+            if (std::hypot(mx - sx1, y - sy1) <= 13.0) nextVelPtHover = 0;
+            else if (std::hypot(mx - sx2, y - sy2) <= 13.0) nextVelPtHover = 1;
         }
     }
 
@@ -1342,22 +1784,34 @@ void X11View::handleMotion(int x, int y) {
     if (!menuOpen) {
         const auto& allSliders = sliders();
         for (int i = 0; i < static_cast<int>(allSliders.size()); ++i) {
-            if (allSliders[static_cast<size_t>(i)].hitRect.contains(x, y)) {
+            if (allSliders[static_cast<size_t>(i)].hitRect.contains(mx, y)) {
                 nextSliderHover = i;
                 break;
             }
         }
     }
 
-    if (hoverBtn != m_hoverButton || hoverPath != m_hoverPath || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
+    if (hoverCopy != m_hoverCopyPart || hoverPaste != m_hoverPastePart ||
+        hoverSavePart != m_hoverSavePart || hoverLoadPart != m_hoverLoadPart ||
+        hoverBtn != m_hoverButton || hoverPath != m_hoverPath || hoverPB != m_hoverPrevBank || hoverNB != m_hoverNextBank ||
         hoverBB != m_hoverBankBox || hoverPP != m_hoverPrevPatch || hoverNP != m_hoverNextPatch ||
         hoverPaB != m_hoverPatchBox || hoverSrch != m_hoverSearchBox || hoverClr != m_hoverSearchClear ||
         hoverRstTune != m_hoverResetTune || hoverPortaTog != m_hoverPortaToggle ||
         hoverPortaMode != m_hoverPortaMode || hoverRstAdsr != m_hoverResetAdsr ||
         hoverAdsr != m_hoverAdsrToggle || hoverRstVel != m_hoverResetVel ||
-        nextVelPresetHover != m_hoverVelPreset || nextVelPtHover != m_hoverVelPoint ||
+        nextVelPresetHover != m_hoverVelPreset || nextInsertBtnHover != m_hoverInsertBtn ||
+        nextVelPtHover != m_hoverVelPoint ||
         nextSliderHover != m_hoverSliderIdx || nextPopupRow != m_hoverPopupRow ||
-        nextHoverScroll != m_hoverScrollbar) {
+        nextHoverScroll != m_hoverScrollbar || nextPartRow != m_hoverPartRow ||
+        nextMuteCh != m_hoverMuteCh || nextSoloCh != m_hoverSoloCh || nextRackVolCh != m_hoverRackVolCh) {
+        m_hoverCopyPart = hoverCopy;
+        m_hoverPastePart = hoverPaste;
+        m_hoverSavePart = hoverSavePart;
+        m_hoverLoadPart = hoverLoadPart;
+        m_hoverPartRow = nextPartRow;
+        m_hoverMuteCh = nextMuteCh;
+        m_hoverSoloCh = nextSoloCh;
+        m_hoverRackVolCh = nextRackVolCh;
         m_hoverButton = hoverBtn;
         m_hoverPath = hoverPath;
         m_hoverPrevBank = hoverPB;
@@ -1375,6 +1829,7 @@ void X11View::handleMotion(int x, int y) {
         m_hoverAdsrToggle = hoverAdsr;
         m_hoverResetVel = hoverRstVel;
         m_hoverVelPreset = nextVelPresetHover;
+        m_hoverInsertBtn = nextInsertBtnHover;
         m_hoverVelPoint = nextVelPtHover;
         m_hoverSliderIdx = nextSliderHover;
         m_hoverPopupRow = nextPopupRow;
@@ -1398,6 +1853,40 @@ void X11View::launchFilePicker() {
         std::string selected = openSf2FileDialogBlocking(initialDir);
         if (!selected.empty()) {
             std::lock_guard<std::mutex> lock(state->mutex);
+            state->mode = 0;
+            state->selectedPath = std::move(selected);
+            state->hasResult.store(true);
+        }
+        state->open.store(false);
+    }).detach();
+}
+
+void X11View::launchSavePartDialog() {
+    if (m_pickerState->open.exchange(true)) return;
+    char defaultName[64] = {};
+    std::snprintf(defaultName, sizeof(defaultName), "part-%02d.sf2part", m_activeChannel + 1);
+    std::string defStr = defaultName;
+    std::shared_ptr<PickerState> state = m_pickerState;
+    std::thread([state, defStr]() {
+        std::string selected = partFileDialogBlocking(true, defStr);
+        if (!selected.empty()) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->mode = 1;
+            state->selectedPath = std::move(selected);
+            state->hasResult.store(true);
+        }
+        state->open.store(false);
+    }).detach();
+}
+
+void X11View::launchLoadPartDialog() {
+    if (m_pickerState->open.exchange(true)) return;
+    std::shared_ptr<PickerState> state = m_pickerState;
+    std::thread([state]() {
+        std::string selected = partFileDialogBlocking(false, "");
+        if (!selected.empty()) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->mode = 2;
             state->selectedPath = std::move(selected);
             state->hasResult.store(true);
         }
@@ -1407,7 +1896,8 @@ void X11View::launchFilePicker() {
 
 void X11View::drawDropdown(const Sf2Status& status) {
     const std::vector<int> banks = collectBanks(status);
-    const int curBank = currentSelectedBank(status);
+    const int curBank = currentSelectedBank(status, m_activeChannel);
+    const int activePresetIdx = status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)];
     const auto patches = collectPatchesInBank(status, curBank);
     const auto searchMatches = (m_dropdownMode == DropdownMode::Search)
                                    ? filterPresetsByQuery(status)
@@ -1474,7 +1964,7 @@ void X11View::drawDropdown(const Sf2Status& status) {
         if (m_dropdownMode == DropdownMode::Search) {
             const PresetEntry* p = searchMatches[static_cast<size_t>(itemIdx)];
             isSelected = (itemIdx == m_selectedSearchRow);
-            const bool isActivePreset = (p->index == status.selectedPresetIndex);
+            const bool isActivePreset = (p->index == activePresetIdx);
 
             if (isSelected || isHovered || isActivePreset) {
                 drawRoundedRect(m_cr, popup.x + 3.0, ry + 1.0, rowW, kPopupRowHeight - 2.0, 4.0);
@@ -1499,7 +1989,7 @@ void X11View::drawDropdown(const Sf2Status& status) {
                 line = formatBankLabel(b);
             } else {
                 const PresetEntry* p = patches[static_cast<size_t>(itemIdx)];
-                isSelected = (p->index == status.selectedPresetIndex);
+                isSelected = (p->index == activePresetIdx);
                 line = formatPatchEntry(*p);
             }
 
@@ -1537,6 +2027,128 @@ void X11View::drawDropdown(const Sf2Status& status) {
     }
 }
 
+void X11View::drawSidebar(const Sf2Status& status) {
+    // Sidebar card background
+    drawRoundedRect(m_cr, 12.0, 42.0, 274.0, 444.0, 8.0);
+    cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
+    cairo_fill_preserve(m_cr);
+    cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
+    cairo_set_line_width(m_cr, 1.0);
+    cairo_stroke(m_cr);
+
+    drawText(m_cr, "PARTS (MIDI CH 1–16)", 20.0, 48.0, 180.0, "Sans Bold 8.5",
+             0.62, 0.68, 0.78, 1.0);
+    drawText(m_cr, "VOL", 222.0, 48.0, 56.0, "Sans Bold 8",
+             0.52, 0.58, 0.68, 1.0, PANGO_ALIGN_CENTER);
+
+    bool anySolo = false;
+    if (m_controller) {
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            if (m_controller->getParamNormalized(makePartParamId(ch, kParamSolo)) >= 0.5) {
+                anySolo = true;
+                break;
+            }
+        }
+    }
+
+    const bool hasPresets = status.loaded && !status.presets.empty();
+
+    for (int ch = 0; ch < kNumParts; ++ch) {
+        const Rect row = partRowRect(ch);
+        const bool isActive = (ch == m_activeChannel);
+        const bool isRowHover = (ch == m_hoverPartRow);
+
+        const bool muted = m_controller && (m_controller->getParamNormalized(makePartParamId(ch, kParamMute)) >= 0.5);
+        const bool soloed = m_controller && (m_controller->getParamNormalized(makePartParamId(ch, kParamSolo)) >= 0.5);
+        const double vol = m_controller ? m_controller->getParamNormalized(makePartParamId(ch, kParamVolume)) : kDefaultVolumeNorm;
+        const bool audible = !muted && (!anySolo || soloed);
+
+        if (isActive || isRowHover) {
+            drawRoundedRect(m_cr, row.x, row.y, row.w, row.h, 4.0);
+            if (isActive) {
+                cairo_set_source_rgba(m_cr, 0.231, 0.510, 0.965, 0.22);
+                cairo_fill_preserve(m_cr);
+                cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+                cairo_set_line_width(m_cr, 1.0);
+                cairo_stroke(m_cr);
+            } else {
+                cairo_set_source_rgba(m_cr, 1.0, 1.0, 1.0, 0.05);
+                cairo_fill(m_cr);
+            }
+        }
+
+        // Channel number
+        char chBuf[8] = {};
+        std::snprintf(chBuf, sizeof(chBuf), "%02d", ch + 1);
+        drawText(m_cr, chBuf, row.x + 3.0, row.y + 4.0, 20.0, "Sans Bold 8.5",
+                 isActive ? 0.55 : 0.68, isActive ? 0.80 : 0.74, isActive ? 1.0 : 0.82, 1.0,
+                 PANGO_ALIGN_CENTER);
+
+        // Mute button
+        const Rect mr = partMuteRect(ch);
+        drawRoundedRect(m_cr, mr.x, mr.y, mr.w, mr.h, 3.0);
+        if (muted) {
+            cairo_set_source_rgb(m_cr, (m_hoverMuteCh == ch) ? 0.92 : 0.82, 0.22, 0.22);
+        } else {
+            cairo_set_source_rgb(m_cr, (m_hoverMuteCh == ch) ? 0.24 : 0.16,
+                                 (m_hoverMuteCh == ch) ? 0.28 : 0.19,
+                                 (m_hoverMuteCh == ch) ? 0.36 : 0.25);
+        }
+        cairo_fill(m_cr);
+        drawText(m_cr, "M", mr.x, mr.y + 2.5, mr.w, "Sans Bold 8",
+                 muted ? 1.0 : 0.72, muted ? 1.0 : 0.76, muted ? 1.0 : 0.82, 1.0, PANGO_ALIGN_CENTER);
+
+        // Solo button
+        const Rect sr = partSoloRect(ch);
+        drawRoundedRect(m_cr, sr.x, sr.y, sr.w, sr.h, 3.0);
+        if (soloed) {
+            cairo_set_source_rgb(m_cr, (m_hoverSoloCh == ch) ? 0.98 : 0.90,
+                                 (m_hoverSoloCh == ch) ? 0.68 : 0.58, 0.08);
+        } else {
+            cairo_set_source_rgb(m_cr, (m_hoverSoloCh == ch) ? 0.24 : 0.16,
+                                 (m_hoverSoloCh == ch) ? 0.28 : 0.19,
+                                 (m_hoverSoloCh == ch) ? 0.36 : 0.25);
+        }
+        cairo_fill(m_cr);
+        drawText(m_cr, "S", sr.x, sr.y + 2.5, sr.w, "Sans Bold 8",
+                 soloed ? 0.08 : 0.72, soloed ? 0.08 : 0.76, soloed ? 0.08 : 0.82, 1.0, PANGO_ALIGN_CENTER);
+
+        // Patch name
+        std::string patchName = "---";
+        if (hasPresets) {
+            const int idx = std::clamp(status.selectedPresetIndices[static_cast<size_t>(ch)],
+                                       0, static_cast<int>(status.presets.size()) - 1);
+            patchName = status.presets[static_cast<size_t>(idx)].name;
+        }
+        drawText(m_cr, patchName.c_str(), row.x + 67.0, row.y + 4.0, 117.0, "Sans 8.5",
+                 isActive ? 0.96 : 0.84, isActive ? 0.98 : 0.88, isActive ? 1.0 : 0.93,
+                 audible ? 1.0 : 0.42, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
+
+        // Compact Volume Slider
+        const Rect tr = partVolTrackRect(ch);
+        drawRoundedRect(m_cr, tr.x, tr.y, tr.w, tr.h, 2.5);
+        cairo_set_source_rgb(m_cr, 0.08, 0.09, 0.12);
+        cairo_fill(m_cr);
+
+        const double fillW = tr.w * std::clamp(vol, 0.0, 1.0);
+        if (fillW > 0.5) {
+            drawRoundedRect(m_cr, tr.x, tr.y, fillW, tr.h, 2.5);
+            if (audible) {
+                cairo_set_source_rgb(m_cr, 0.231, 0.510, 0.965);
+            } else {
+                cairo_set_source_rgb(m_cr, 0.36, 0.42, 0.52);
+            }
+            cairo_fill(m_cr);
+        }
+
+        const double thumbX = tr.x + fillW;
+        const double thumbR = (m_draggingRackVolCh == ch || m_hoverRackVolCh == ch) ? 5.0 : 4.0;
+        cairo_arc(m_cr, thumbX, tr.y + tr.h * 0.5, thumbR, 0.0, 2.0 * 3.14159265358979323846);
+        cairo_set_source_rgb(m_cr, 0.95, 0.97, 1.0);
+        cairo_fill(m_cr);
+    }
+}
+
 void X11View::draw() {
     if (!m_cr || !m_surface || !m_backCr || !m_backSurface) return;
 
@@ -1545,7 +2157,7 @@ void X11View::draw() {
     cairo_new_path(m_cr);
 
     const Sf2Status status = m_controller ? m_controller->getUiStatus() : Sf2Status{};
-    const bool adsrEnabled = m_controller ? (m_controller->getParamNormalized(kParamAdsrEnabled) >= 0.5) : false;
+    const bool adsrEnabled = m_controller ? (m_controller->getParamNormalized(activeParam(kParamAdsrEnabled)) >= 0.5) : false;
 
     // Background
     cairo_set_source_rgb(m_cr, 0.094, 0.106, 0.133); // #181B22
@@ -1556,11 +2168,71 @@ void X11View::draw() {
     cairo_rectangle(m_cr, 0.0, 0.0, kWidth, 3.0);
     cairo_fill(m_cr);
 
-    // Title & subtitle
-    drawText(m_cr, "AT SF2 Player", 20.0, 14.0, 220.0, "Sans Bold 13",
+    // Title & subtitle across full top bar
+    drawText(m_cr, "AT SF2 Player  •  MULTI-PART", 14.0, 14.0, 320.0, "Sans Bold 13",
              0.94, 0.96, 0.98, 1.0);
-    drawText(m_cr, "v" PLUGIN_VERSION "  •  SoundFont (.sf2) Player", 400.0, 17.0, 280.0, "Sans 9.5",
+
+    // Top-bar Copy / Paste / Save / Load Part buttons
+    {
+        const Rect cpr = copyPartRect();
+        drawRoundedRect(m_cr, cpr.x, cpr.y, cpr.w, cpr.h, 11.0);
+        cairo_set_source_rgb(m_cr, m_hoverCopyPart ? 0.24 : 0.18,
+                             m_hoverCopyPart ? 0.28 : 0.21,
+                             m_hoverCopyPart ? 0.36 : 0.27);
+        cairo_fill(m_cr);
+        drawText(m_cr, "Copy", cpr.x, cpr.y + 4.0, cpr.w, "Sans Bold 8.5",
+                 0.88, 0.92, 0.98, 1.0, PANGO_ALIGN_CENTER);
+
+        const Rect ppr = pastePartRect();
+        drawRoundedRect(m_cr, ppr.x, ppr.y, ppr.w, ppr.h, 11.0);
+        if (m_copiedPart.hasData) {
+            cairo_set_source_rgb(m_cr, m_hoverPastePart ? 0.294 : 0.231,
+                                 m_hoverPastePart ? 0.561 : 0.510,
+                                 m_hoverPastePart ? 0.980 : 0.965);
+        } else {
+            cairo_set_source_rgb(m_cr, 0.14, 0.16, 0.21);
+        }
+        cairo_fill(m_cr);
+        char pasteBuf[24] = "Paste";
+        if (m_copiedPart.hasData) {
+            std::snprintf(pasteBuf, sizeof(pasteBuf), "Paste (%02d)", m_copiedPart.sourceChannel + 1);
+        }
+        drawText(m_cr, pasteBuf, ppr.x, ppr.y + 4.0, ppr.w, "Sans Bold 8.5",
+                 m_copiedPart.hasData ? 1.0 : 0.45,
+                 m_copiedPart.hasData ? 1.0 : 0.50,
+                 m_copiedPart.hasData ? 1.0 : 0.58, 1.0, PANGO_ALIGN_CENTER);
+
+        const Rect spr = savePartRect();
+        drawRoundedRect(m_cr, spr.x, spr.y, spr.w, spr.h, 11.0);
+        cairo_set_source_rgb(m_cr, m_hoverSavePart ? 0.24 : 0.18,
+                             m_hoverSavePart ? 0.28 : 0.21,
+                             m_hoverSavePart ? 0.36 : 0.27);
+        cairo_fill(m_cr);
+        drawText(m_cr, "Save Part", spr.x, spr.y + 4.0, spr.w, "Sans Bold 8.5",
+                 0.88, 0.92, 0.98, 1.0, PANGO_ALIGN_CENTER);
+
+        const Rect lpr = loadPartRect();
+        drawRoundedRect(m_cr, lpr.x, lpr.y, lpr.w, lpr.h, 11.0);
+        cairo_set_source_rgb(m_cr, m_hoverLoadPart ? 0.24 : 0.18,
+                             m_hoverLoadPart ? 0.28 : 0.21,
+                             m_hoverLoadPart ? 0.36 : 0.27);
+        cairo_fill(m_cr);
+        drawText(m_cr, "Load Part", lpr.x, lpr.y + 4.0, lpr.w, "Sans Bold 8.5",
+                 0.88, 0.92, 0.98, 1.0, PANGO_ALIGN_CENTER);
+    }
+
+    char partSubBuf[96] = {};
+    std::snprintf(partSubBuf, sizeof(partSubBuf), "v" PLUGIN_VERSION "  •  Editing Part %02d (MIDI Ch %d)",
+                  m_activeChannel + 1, m_activeChannel + 1);
+    drawText(m_cr, partSubBuf, kWidth - 360.0, 17.0, 340.0, "Sans 9.5",
              0.58, 0.64, 0.72, 1.0, PANGO_ALIGN_RIGHT);
+
+    // Left 16-part Rack Sidebar
+    drawSidebar(status);
+
+    // Translate into right-hand 700px main panel
+    cairo_save(m_cr);
+    cairo_translate(m_cr, static_cast<double>(kSidebarWidth), 0.0);
 
     // SoundFont file card
     drawRoundedRect(m_cr, 20.0, 42.0, 460.0, 66.0, 8.0);
@@ -1570,8 +2242,9 @@ void X11View::draw() {
     cairo_set_line_width(m_cr, 1.0);
     cairo_stroke(m_cr);
 
+    const std::string& activeWarning = status.warnings[static_cast<size_t>(m_activeChannel)];
     const bool hasError = !status.loading && !status.error.empty();
-    const bool hasWarning = !status.loading && status.loaded && !status.warning.empty();
+    const bool hasWarning = !status.loading && status.loaded && !activeWarning.empty();
 
     // Status LED
     double ledR = 0.45, ledG = 0.50, ledB = 0.58;
@@ -1595,7 +2268,7 @@ void X11View::draw() {
     } else if (hasError) {
         subLine = status.error;
     } else if (hasWarning) {
-        subLine = status.warning;
+        subLine = activeWarning;
     } else if (status.loaded) {
         const auto banks = collectBanks(status);
         char buf[128] = {};
@@ -1678,7 +2351,7 @@ void X11View::draw() {
 
     char bankStr[32] = "---";
     if (hasPresets) {
-        std::snprintf(bankStr, sizeof(bankStr), "%03d", currentSelectedBank(status));
+        std::snprintf(bankStr, sizeof(bankStr), "%03d", currentSelectedBank(status, m_activeChannel));
     }
     drawText(m_cr, bankStr, bbox.x + 6.0, bbox.y + 5.0, bbox.w - 22.0, "Sans 9.5",
              hasPresets ? 0.94 : 0.48, hasPresets ? 0.96 : 0.52, hasPresets ? 0.99 : 0.58, 1.0);
@@ -1705,7 +2378,8 @@ void X11View::draw() {
 
     std::string patchLabel = "No patches";
     if (hasPresets) {
-        const int idx = std::clamp(status.selectedPresetIndex, 0, static_cast<int>(status.presets.size()) - 1);
+        const int idx = std::clamp(status.selectedPresetIndices[static_cast<size_t>(m_activeChannel)],
+                                   0, static_cast<int>(status.presets.size()) - 1);
         patchLabel = formatPatchEntry(status.presets[static_cast<size_t>(idx)]);
     }
     drawText(m_cr, patchLabel.c_str(), pbox.x + 8.0, pbox.y + 5.0, pbox.w - 26.0, "Sans 9.5",
@@ -1745,8 +2419,8 @@ void X11View::draw() {
                  m_hoverSearchClear ? 1.0 : 0.80, 1.0, PANGO_ALIGN_CENTER);
     }
 
-    // Volume & Mod card
-    drawRoundedRect(m_cr, 20.0, 194.0, 460.0, 42.0, 8.0);
+    // Volume, Mod, Reverb & Chorus card
+    drawRoundedRect(m_cr, 20.0, 194.0, 460.0, 68.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
@@ -1754,7 +2428,7 @@ void X11View::draw() {
     cairo_stroke(m_cr);
 
     // Coarse & Fine Tuning card
-    drawRoundedRect(m_cr, 20.0, 244.0, 460.0, 42.0, 8.0);
+    drawRoundedRect(m_cr, 20.0, 272.0, 460.0, 42.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
@@ -1777,30 +2451,30 @@ void X11View::draw() {
     drawPillBtn(resetTuneRect(), "Reset", false, m_hoverResetTune);
 
     // Portamento card
-    drawRoundedRect(m_cr, 20.0, 294.0, 460.0, 42.0, 8.0);
+    drawRoundedRect(m_cr, 20.0, 322.0, 460.0, 42.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
     cairo_set_line_width(m_cr, 1.0);
     cairo_stroke(m_cr);
 
-    const bool portaEnabled = m_controller ? (m_controller->getParamNormalized(kParamPortamentoEnabled) >= 0.5) : false;
-    const bool portaLegato = m_controller ? (m_controller->getParamNormalized(kParamPortamentoMode) >= 0.5) : false;
+    const bool portaEnabled = m_controller ? (m_controller->getParamNormalized(activeParam(kParamPortamentoEnabled)) >= 0.5) : false;
+    const bool portaLegato = m_controller ? (m_controller->getParamNormalized(activeParam(kParamPortamentoMode)) >= 0.5) : false;
     drawPillBtn(portaToggleRect(), portaEnabled ? "Porta: ON" : "Porta: OFF", portaEnabled, m_hoverPortaToggle);
     drawPillBtn(portaModeRect(), portaLegato ? "Legato" : "Retrig", portaEnabled, m_hoverPortaMode, !portaEnabled);
 
     // ADSR card
-    drawRoundedRect(m_cr, 20.0, 344.0, 460.0, 116.0, 8.0);
+    drawRoundedRect(m_cr, 20.0, 372.0, 460.0, 114.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
     cairo_set_line_width(m_cr, 1.0);
     cairo_stroke(m_cr);
 
-    drawText(m_cr, "Envelope (ADSR)", 34.0, 352.0, 140.0, "Sans Bold 9.5",
+    drawText(m_cr, "Envelope (ADSR)", 34.0, 380.0, 140.0, "Sans Bold 9.5",
              0.88, 0.91, 0.96, 1.0);
     if (!adsrEnabled) {
-        drawText(m_cr, "SF2 native (15 ms anti-click)", 158.0, 353.0, 134.0, "Sans 8",
+        drawText(m_cr, "SF2 native (15 ms anti-click)", 158.0, 381.0, 134.0, "Sans 8",
                  0.55, 0.61, 0.69, 1.0);
     }
 
@@ -1811,7 +2485,7 @@ void X11View::draw() {
     const auto& allSliders = sliders();
     for (int i = 0; i < static_cast<int>(allSliders.size()); ++i) {
         const auto& spec = allSliders[static_cast<size_t>(i)];
-        const double val = m_controller ? m_controller->getParamNormalized(spec.paramId) : spec.defaultValue;
+        const double val = m_controller ? m_controller->getParamNormalized(activeParam(spec.paramId)) : spec.defaultValue;
         const bool dimmed = (spec.isAdsr && !adsrEnabled) || (spec.paramId == kParamGlideTime && !portaEnabled);
         const double alpha = dimmed ? 0.45 : 1.0;
 
@@ -1911,6 +2585,8 @@ void X11View::draw() {
         g_object_unref(layout);
     }
 
+    cairo_restore(m_cr); // end main panel translation
+
     cairo_surface_flush(m_backSurface);
     m_cr = origCr;
     cairo_set_source_surface(m_cr, m_backSurface, 0.0, 0.0);
@@ -1922,7 +2598,7 @@ void X11View::draw() {
 
 void X11View::drawVelocityPanel() {
     // Card background
-    drawRoundedRect(m_cr, 492.0, 48.0, 188.0, 412.0, 8.0);
+    drawRoundedRect(m_cr, 492.0, 48.0, 188.0, 438.0, 8.0);
     cairo_set_source_rgb(m_cr, 0.129, 0.149, 0.192);
     cairo_fill_preserve(m_cr);
     cairo_set_source_rgb(m_cr, 0.20, 0.23, 0.29);
@@ -1977,10 +2653,10 @@ void X11View::drawVelocityPanel() {
              0.55, 0.62, 0.72, 0.85, PANGO_ALIGN_RIGHT);
 
     const VelocityCurve curve{
-        m_controller ? m_controller->getParamNormalized(kParamVelP1X) : kDefaultVelP1X,
-        m_controller ? m_controller->getParamNormalized(kParamVelP1Y) : kDefaultVelP1Y,
-        m_controller ? m_controller->getParamNormalized(kParamVelP2X) : kDefaultVelP2X,
-        m_controller ? m_controller->getParamNormalized(kParamVelP2Y) : kDefaultVelP2Y,
+        m_controller ? m_controller->getParamNormalized(activeParam(kParamVelP1X)) : kDefaultVelP1X,
+        m_controller ? m_controller->getParamNormalized(activeParam(kParamVelP1Y)) : kDefaultVelP1Y,
+        m_controller ? m_controller->getParamNormalized(activeParam(kParamVelP2X)) : kDefaultVelP2X,
+        m_controller ? m_controller->getParamNormalized(activeParam(kParamVelP2Y)) : kDefaultVelP2Y,
     };
 
     // Shaded area under curve
@@ -2063,8 +2739,27 @@ void X11View::drawVelocityPanel() {
                  0.88, 0.92, 0.98, 1.0, PANGO_ALIGN_CENTER);
     }
 
-    drawText(m_cr, "Drag P1/P2 points on graph.\nSnap to left/right edges for Fixed.",
-             506.0, 418.0, 162.0, "Sans 7.5", 0.54, 0.60, 0.68, 1.0);
+    // Pre-volume Insert Output selector
+    drawText(m_cr, "Insert Out (Pre-Vol)", 506.0, 424.0, 162.0, "Sans Bold 8.5", 0.65, 0.72, 0.82, 1.0);
+    const int activeIns = m_controller ? insertBusFromNorm(m_controller->getParamNormalized(activeParam(kParamInsertBus))) : 0;
+    static constexpr const char* kInsLabels[5] = {"Main", "1", "2", "3", "4"};
+    for (int b = 0; b <= kNumInsertBuses; ++b) {
+        const Rect ir = insertBtnRect(b);
+        const bool isActive = (b == activeIns);
+        const bool hov = (m_hoverInsertBtn == b);
+        drawRoundedRect(m_cr, ir.x, ir.y, ir.w, ir.h, 5.0);
+        if (isActive) {
+            cairo_set_source_rgb(m_cr, hov ? 0.294 : 0.231, hov ? 0.561 : 0.510, hov ? 0.980 : 0.965);
+        } else {
+            cairo_set_source_rgb(m_cr, hov ? 0.24 : 0.18, hov ? 0.28 : 0.21, hov ? 0.36 : 0.27);
+        }
+        cairo_fill_preserve(m_cr);
+        cairo_set_source_rgb(m_cr, isActive ? 0.35 : 0.27, isActive ? 0.62 : 0.32, isActive ? 0.99 : 0.40);
+        cairo_set_line_width(m_cr, 1.0);
+        cairo_stroke(m_cr);
+        drawText(m_cr, kInsLabels[b], ir.x, ir.y + 3.5, ir.w, "Sans Bold 8",
+                 isActive ? 1.0 : 0.84, isActive ? 1.0 : 0.88, isActive ? 1.0 : 0.94, 1.0, PANGO_ALIGN_CENTER);
+    }
 }
 
 } // namespace SuperSimpleSF2

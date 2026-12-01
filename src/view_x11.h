@@ -54,8 +54,10 @@ public:
     void requestRedraw();
     void detachController();
 
-    static constexpr int kWidth = 700;
-    static constexpr int kHeight = 478;
+    static constexpr int kSidebarWidth = 290;
+    static constexpr int kMainWidth = 700;
+    static constexpr int kWidth = kSidebarWidth + kMainWidth;
+    static constexpr int kHeight = 506;
 
 private:
     struct Rect {
@@ -89,6 +91,7 @@ private:
         std::atomic<bool> open{false};
         std::atomic<bool> hasResult{false};
         std::string selectedPath;
+        int mode = 0; // 0 = load SF2, 1 = save part preset, 2 = load part preset
     };
 
     void processXEvents();
@@ -100,6 +103,8 @@ private:
     void drawDropdown(const Sf2Status& status);
 
     void launchFilePicker();
+    void launchSavePartDialog();
+    void launchLoadPartDialog();
     void stepBank(int delta);
     void stepPatch(int delta);
     void updateScrollFromMouseY(int y, int totalItems);
@@ -107,10 +112,31 @@ private:
     void resetTuning();
     void resetEnvelope();
     void setVelocityPoints(double x1, double y1, double x2, double y2);
+    void drawSidebar(const Sf2Status& status);
     void drawVelocityPanel();
+    void selectActiveChannel(int ch);
+    void copyActivePart();
+    void pasteToActivePart();
+    bool savePartPresetToFile(const std::string& path) const;
+    bool loadPartPresetFromFile(const std::string& path);
+    void applyPartValuesToActiveChannel(int presetIndex, const std::array<double, kParamsPerPart>& params);
+    Steinberg::Vst::ParamID activeParam(Steinberg::Vst::ParamID localId) const {
+        return makePartParamId(m_activeChannel, localId);
+    }
     std::vector<const PresetEntry*> filterPresetsByQuery(const Sf2Status& status) const;
     static double sliderValueFromX(const SliderSpec& spec, int x);
-    static const std::array<SliderSpec, 9>& sliders();
+    static double rackVolFromX(int x);
+    static const std::array<SliderSpec, 11>& sliders();
+
+    static Rect partRowRect(int ch);
+    static Rect partMuteRect(int ch);
+    static Rect partSoloRect(int ch);
+    static Rect partVolTrackRect(int ch);
+    static Rect partVolHitRect(int ch);
+    static Rect copyPartRect();
+    static Rect pastePartRect();
+    static Rect savePartRect();
+    static Rect loadPartRect();
 
     static Rect loadButtonRect();
     static Rect pathLineRect();
@@ -131,6 +157,7 @@ private:
     static Rect velGraphRect();
     static Rect resetVelRect();
     static Rect velPresetRect(int idx);
+    static Rect insertBtnRect(int idx);
 
     Controller* m_controller = nullptr;
     Steinberg::IPlugFrame* m_plugFrame = nullptr;
@@ -165,6 +192,7 @@ private:
     bool m_hoverAdsrToggle = false;
     bool m_hoverResetVel = false;
     int m_hoverVelPreset = -1;
+    int m_hoverInsertBtn = -1;
     int m_hoverVelPoint = -1;    // 0 = P1, 1 = P2
     int m_draggingVelPoint = -1; // 0 = P1, 1 = P2
 
@@ -183,8 +211,26 @@ private:
     bool m_hoverScrollbar = false;
     bool m_draggingScrollbar = false;
 
+    struct CopiedPartBuffer {
+        bool hasData = false;
+        int sourceChannel = 0;
+        int presetIndex = 0;
+        std::array<double, kParamsPerPart> params{};
+    };
+    CopiedPartBuffer m_copiedPart;
+    bool m_hoverCopyPart = false;
+    bool m_hoverPastePart = false;
+    bool m_hoverSavePart = false;
+    bool m_hoverLoadPart = false;
+
     int m_hoverSliderIdx = -1;
     int m_draggingSliderIdx = -1;
+    int m_activeChannel = 0;
+    int m_hoverPartRow = -1;
+    int m_hoverMuteCh = -1;
+    int m_hoverSoloCh = -1;
+    int m_hoverRackVolCh = -1;
+    int m_draggingRackVolCh = -1;
     unsigned long m_lastClickTime = 0;
 
     std::atomic<bool> m_needsRedraw{false};

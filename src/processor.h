@@ -8,6 +8,7 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -76,6 +77,30 @@ public:
     Steinberg::uint32 PLUGIN_API getProcessContextRequirements() SMTG_OVERRIDE;
 
 private:
+    struct PartAtomics {
+        std::atomic<double> volumeNorm{kDefaultVolumeNorm};
+        std::atomic<double> modWheelNorm{kDefaultModWheelNorm};
+        std::atomic<bool> adsrEnabled{false};
+        std::atomic<double> attackNorm{kDefaultAttackNorm};
+        std::atomic<double> decayNorm{kDefaultDecayNorm};
+        std::atomic<double> sustainNorm{kDefaultSustainLevelNorm};
+        std::atomic<double> releaseNorm{kDefaultReleaseNorm};
+        std::atomic<double> coarseTuneNorm{kDefaultCoarseTuneNorm};
+        std::atomic<double> fineTuneNorm{kDefaultFineTuneNorm};
+        std::atomic<bool> portaEnabled{false};
+        std::atomic<bool> portaLegato{false};
+        std::atomic<double> glideTimeNorm{kDefaultGlideTimeNorm};
+        std::atomic<double> velP1X{kDefaultVelP1X};
+        std::atomic<double> velP1Y{kDefaultVelP1Y};
+        std::atomic<double> velP2X{kDefaultVelP2X};
+        std::atomic<double> velP2Y{kDefaultVelP2Y};
+        std::atomic<bool> muted{false};
+        std::atomic<bool> soloed{false};
+        std::atomic<double> reverbSendNorm{kDefaultReverbSendNorm};
+        std::atomic<double> chorusSendNorm{kDefaultChorusSendNorm};
+        std::atomic<int> insertBus{0};
+    };
+
     void handleParameterChanges(Steinberg::Vst::IParameterChanges* paramChanges);
     void sendStatusToController(const Sf2Status& status);
 
@@ -86,31 +111,21 @@ private:
     SynthEngine m_synth;
 
     bool m_audioOutActive = true;
+    bool m_reverbOutActive = true;
+    bool m_chorusOutActive = true;
+    std::array<bool, kNumInsertBuses> m_insertOutActive{{true, true, true, true}};
     bool m_eventInActive = true;
     int m_sampleRate = 44100;
     int m_maxBlockSize = 4096;
 
-    std::atomic<double> m_volumeNorm{kDefaultVolumeNorm};
-    std::atomic<double> m_modWheelNorm{kDefaultModWheelNorm};
-    std::atomic<bool> m_adsrEnabled{true};
-    std::atomic<double> m_attackNorm{kDefaultAttackNorm};
-    std::atomic<double> m_decayNorm{kDefaultDecayNorm};
-    std::atomic<double> m_sustainNorm{kDefaultSustainLevelNorm};
-    std::atomic<double> m_releaseNorm{kDefaultReleaseNorm};
-    std::atomic<double> m_coarseTuneNorm{kDefaultCoarseTuneNorm};
-    std::atomic<double> m_fineTuneNorm{kDefaultFineTuneNorm};
-    std::atomic<bool> m_portaEnabled{false};
-    std::atomic<bool> m_portaLegato{false};
-    std::atomic<double> m_glideTimeNorm{kDefaultGlideTimeNorm};
-    std::atomic<double> m_velP1X{kDefaultVelP1X};
-    std::atomic<double> m_velP1Y{kDefaultVelP1Y};
-    std::atomic<double> m_velP2X{kDefaultVelP2X};
-    std::atomic<double> m_velP2Y{kDefaultVelP2Y};
+    std::array<PartAtomics, kNumParts> m_parts;
 
     std::mutex m_stateMutex;
     std::string m_sf2Path;
-    int32_t m_selectedPresetIndex = 0;
-    ExpectedPresetInfo m_expectedPreset;
+    int32_t m_sf2PresetCount = -1;
+    uint64_t m_sf2PresetHash = 0;
+    std::array<int32_t, kNumParts> m_selectedPresetIndices{};
+    std::array<ExpectedPresetInfo, kNumParts> m_expectedPresets;
 };
 
 } // namespace SuperSimpleSF2

@@ -16,21 +16,28 @@ using namespace Steinberg::Vst;
 
 Processor::Processor() {
     FUNKNOWN_CTOR
-    m_synth.setVolumeGain(volumeNormToGain(kDefaultVolumeNorm));
+    for (int ch = 0; ch < kNumParts; ++ch) {
+        m_synth.setPartVolumeGain(ch, volumeNormToGain(kDefaultVolumeNorm));
+    }
     m_synth.setStatusCallback([this](const Sf2Status& status) {
         if (status.loaded) {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            m_selectedPresetIndex = status.selectedPresetIndex;
-            m_expectedPreset.active = false;
-            m_expectedPreset.index = status.selectedPresetIndex;
-            m_expectedPreset.sf2PresetCount = status.presetCount;
-            m_expectedPreset.sf2PresetHash = status.presetHash;
-            if (status.selectedPresetIndex >= 0 &&
-                status.selectedPresetIndex < static_cast<int>(status.presets.size())) {
-                const auto& p = status.presets[static_cast<size_t>(status.selectedPresetIndex)];
-                m_expectedPreset.bank = p.bank;
-                m_expectedPreset.program = p.program;
-                m_expectedPreset.name = p.name;
+            m_sf2PresetCount = status.presetCount;
+            m_sf2PresetHash = status.presetHash;
+            for (int ch = 0; ch < kNumParts; ++ch) {
+                const size_t idx = static_cast<size_t>(ch);
+                const int32_t presetIdx = status.selectedPresetIndices[idx];
+                m_selectedPresetIndices[idx] = presetIdx;
+                m_expectedPresets[idx].active = false;
+                m_expectedPresets[idx].index = presetIdx;
+                m_expectedPresets[idx].sf2PresetCount = status.presetCount;
+                m_expectedPresets[idx].sf2PresetHash = status.presetHash;
+                if (presetIdx >= 0 && presetIdx < static_cast<int32_t>(status.presets.size())) {
+                    const auto& p = status.presets[static_cast<size_t>(presetIdx)];
+                    m_expectedPresets[idx].bank = p.bank;
+                    m_expectedPresets[idx].program = p.program;
+                    m_expectedPresets[idx].name = p.name;
+                }
             }
         }
         sendStatusToController(status);
@@ -103,24 +110,40 @@ tresult PLUGIN_API Processor::setIoMode(IoMode /*mode*/) {
 }
 
 int32 PLUGIN_API Processor::getBusCount(MediaType type, BusDirection dir) {
-    if (type == kAudio && dir == kOutput) return 1;
+    if (type == kAudio && dir == kOutput) return 3 + kNumInsertBuses;
     if (type == kEvent && dir == kInput) return 1;
     return 0;
 }
 
 tresult PLUGIN_API Processor::getBusInfo(MediaType type, BusDirection dir, int32 index, BusInfo& bus) {
-    if (index != 0) return kInvalidArgument;
-
     if (type == kAudio && dir == kOutput) {
+        if (index < 0 || index >= 3 + kNumInsertBuses) return kInvalidArgument;
         bus.mediaType = kAudio;
         bus.direction = kOutput;
         bus.channelCount = 2;
-        UString128("Main Out").copyTo(bus.name, 128);
-        bus.busType = kMain;
-        bus.flags = BusInfo::kDefaultActive;
+        if (index == 0) {
+            UString128("Main Out").copyTo(bus.name, 128);
+            bus.busType = kMain;
+            bus.flags = BusInfo::kDefaultActive;
+        } else if (index == 1) {
+            UString128("Reverb Send").copyTo(bus.name, 128);
+            bus.busType = kAux;
+            bus.flags = BusInfo::kDefaultActive;
+        } else if (index == 2) {
+            UString128("Chorus Send").copyTo(bus.name, 128);
+            bus.busType = kAux;
+            bus.flags = BusInfo::kDefaultActive;
+        } else {
+            char buf[32] = {};
+            std::snprintf(buf, sizeof(buf), "Insert %d", index - 2);
+            UString128(buf).copyTo(bus.name, 128);
+            bus.busType = kAux;
+            bus.flags = BusInfo::kDefaultActive;
+        }
         return kResultOk;
     }
     if (type == kEvent && dir == kInput) {
+        if (index != 0) return kInvalidArgument;
         bus.mediaType = kEvent;
         bus.direction = kInput;
         bus.channelCount = 16;
@@ -137,12 +160,18 @@ tresult PLUGIN_API Processor::getRoutingInfo(RoutingInfo& /*inInfo*/, RoutingInf
 }
 
 tresult PLUGIN_API Processor::activateBus(MediaType type, BusDirection dir, int32 index, TBool state) {
-    if (index != 0) return kInvalidArgument;
     if (type == kAudio && dir == kOutput) {
-        m_audioOutActive = (state != 0);
-        return kResultOk;
+        if (index == 0) { m_audioOutActive = (state != 0); return kResultOk; }
+        if (index == 1) { m_reverbOutActive = (state != 0); return kResultOk; }
+        if (index == 2) { m_chorusOutActive = (state != 0); return kResultOk; }
+        if (index >= 3 && index < 3 + kNumInsertBuses) {
+            m_insertOutActive[static_cast<size_t>(index - 3)] = (state != 0);
+            return kResultOk;
+        }
+        return kInvalidArgument;
     }
     if (type == kEvent && dir == kInput) {
+        if (index != 0) return kInvalidArgument;
         m_eventInActive = (state != 0);
         return kResultOk;
     }
@@ -160,95 +189,143 @@ tresult PLUGIN_API Processor::setState(IBStream* state) {
     PluginStateData data;
     if (!data.readFromStream(state)) return kResultFalse;
 
-    m_volumeNorm.store(data.volumeNorm, std::memory_order_relaxed);
-    m_modWheelNorm.store(data.modWheelNorm, std::memory_order_relaxed);
-    m_adsrEnabled.store(data.adsr.enabled, std::memory_order_relaxed);
-    m_attackNorm.store(data.adsr.attackNorm, std::memory_order_relaxed);
-    m_decayNorm.store(data.adsr.decayNorm, std::memory_order_relaxed);
-    m_sustainNorm.store(data.adsr.sustainNorm, std::memory_order_relaxed);
-    m_releaseNorm.store(data.adsr.releaseNorm, std::memory_order_relaxed);
-    m_coarseTuneNorm.store(data.coarseTuneNorm, std::memory_order_relaxed);
-    m_fineTuneNorm.store(data.fineTuneNorm, std::memory_order_relaxed);
-    m_portaEnabled.store(data.portamento.enabled, std::memory_order_relaxed);
-    m_portaLegato.store(data.portamento.legato, std::memory_order_relaxed);
-    m_glideTimeNorm.store(data.portamento.glideNorm, std::memory_order_relaxed);
-    m_velP1X.store(data.velocityCurve.p1x, std::memory_order_relaxed);
-    m_velP1Y.store(data.velocityCurve.p1y, std::memory_order_relaxed);
-    m_velP2X.store(data.velocityCurve.p2x, std::memory_order_relaxed);
-    m_velP2Y.store(data.velocityCurve.p2y, std::memory_order_relaxed);
+    std::array<int32_t, kNumParts> targetPresets{};
+    for (int ch = 0; ch < kNumParts; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        const PartStateData& pd = data.parts[idx];
+        PartAtomics& pa = m_parts[idx];
 
-    m_synth.setVolumeGain(volumeNormToGain(data.volumeNorm));
-    m_synth.setModWheel(-1, static_cast<float>(data.modWheelNorm));
-    m_synth.setAdsrSettings(data.adsr);
-    m_synth.setTuning(-1, tuningSemitonesTotal(data.coarseTuneNorm, data.fineTuneNorm));
-    m_synth.setPortamentoSettings(data.portamento);
+        pa.volumeNorm.store(pd.volumeNorm, std::memory_order_relaxed);
+        pa.modWheelNorm.store(pd.modWheelNorm, std::memory_order_relaxed);
+        pa.adsrEnabled.store(pd.adsr.enabled, std::memory_order_relaxed);
+        pa.attackNorm.store(pd.adsr.attackNorm, std::memory_order_relaxed);
+        pa.decayNorm.store(pd.adsr.decayNorm, std::memory_order_relaxed);
+        pa.sustainNorm.store(pd.adsr.sustainNorm, std::memory_order_relaxed);
+        pa.releaseNorm.store(pd.adsr.releaseNorm, std::memory_order_relaxed);
+        pa.coarseTuneNorm.store(pd.coarseTuneNorm, std::memory_order_relaxed);
+        pa.fineTuneNorm.store(pd.fineTuneNorm, std::memory_order_relaxed);
+        pa.portaEnabled.store(pd.portamento.enabled, std::memory_order_relaxed);
+        pa.portaLegato.store(pd.portamento.legato, std::memory_order_relaxed);
+        pa.glideTimeNorm.store(pd.portamento.glideNorm, std::memory_order_relaxed);
+        pa.velP1X.store(pd.velocityCurve.p1x, std::memory_order_relaxed);
+        pa.velP1Y.store(pd.velocityCurve.p1y, std::memory_order_relaxed);
+        pa.velP2X.store(pd.velocityCurve.p2x, std::memory_order_relaxed);
+        pa.velP2Y.store(pd.velocityCurve.p2y, std::memory_order_relaxed);
+        pa.muted.store(pd.muted, std::memory_order_relaxed);
+        pa.soloed.store(pd.soloed, std::memory_order_relaxed);
+        pa.reverbSendNorm.store(pd.reverbSendNorm, std::memory_order_relaxed);
+        pa.chorusSendNorm.store(pd.chorusSendNorm, std::memory_order_relaxed);
+        pa.insertBus.store(pd.insertBus, std::memory_order_relaxed);
+
+        m_synth.setPartVolumeGain(ch, volumeNormToGain(pd.volumeNorm));
+        m_synth.setPartMute(ch, pd.muted);
+        m_synth.setPartSolo(ch, pd.soloed);
+        m_synth.setPartReverbSend(ch, static_cast<float>(pd.reverbSendNorm));
+        m_synth.setPartChorusSend(ch, static_cast<float>(pd.chorusSendNorm));
+        m_synth.setPartInsertBus(ch, pd.insertBus);
+        m_synth.setModWheel(ch, static_cast<float>(pd.modWheelNorm));
+        m_synth.setAdsrSettings(ch, pd.adsr);
+        m_synth.setTuning(ch, tuningSemitonesTotal(pd.coarseTuneNorm, pd.fineTuneNorm));
+        m_synth.setPortamentoSettings(ch, pd.portamento);
+
+        targetPresets[idx] = pd.selectedPresetIndex;
+    }
 
     std::string previousPath;
-    int32_t previousPreset = 0;
+    std::array<int32_t, kNumParts> previousPresets{};
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         previousPath = m_sf2Path;
-        previousPreset = m_selectedPresetIndex;
+        previousPresets = m_selectedPresetIndices;
         m_sf2Path = data.sf2Path;
-        m_selectedPresetIndex = data.selectedPresetIndex;
-        m_expectedPreset.active = false;
-        m_expectedPreset.index = data.selectedPresetIndex;
-        m_expectedPreset.bank = data.selectedPresetBank;
-        m_expectedPreset.program = data.selectedPresetProgram;
-        m_expectedPreset.name = data.selectedPresetName;
-        m_expectedPreset.sf2PresetCount = data.sf2PresetCount;
-        m_expectedPreset.sf2PresetHash = data.sf2PresetHash;
+        m_sf2PresetCount = data.sf2PresetCount;
+        m_sf2PresetHash = data.sf2PresetHash;
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            const size_t idx = static_cast<size_t>(ch);
+            const PartStateData& pd = data.parts[idx];
+            m_selectedPresetIndices[idx] = pd.selectedPresetIndex;
+            m_expectedPresets[idx].active = false;
+            m_expectedPresets[idx].index = pd.selectedPresetIndex;
+            m_expectedPresets[idx].bank = pd.selectedPresetBank;
+            m_expectedPresets[idx].program = pd.selectedPresetProgram;
+            m_expectedPresets[idx].name = pd.selectedPresetName;
+            m_expectedPresets[idx].sf2PresetCount = data.sf2PresetCount;
+            m_expectedPresets[idx].sf2PresetHash = data.sf2PresetHash;
+        }
     }
 
     if (data.sf2Path != previousPath || (!data.sf2Path.empty() && !m_synth.getStatus().loaded)) {
-        m_synth.requestLoadAsync(data.sf2Path, data.selectedPresetIndex);
-    } else if (data.selectedPresetIndex != previousPreset) {
-        m_synth.setSelectedPreset(data.selectedPresetIndex);
+        m_synth.requestLoadAsync(data.sf2Path, targetPresets);
+    } else {
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            const size_t idx = static_cast<size_t>(ch);
+            if (targetPresets[idx] != previousPresets[idx]) {
+                m_synth.setSelectedPreset(ch, targetPresets[idx]);
+            }
+        }
     }
     return kResultOk;
 }
 
 tresult PLUGIN_API Processor::getState(IBStream* state) {
     PluginStateData data;
-    data.volumeNorm = m_volumeNorm.load(std::memory_order_relaxed);
-    data.modWheelNorm = m_modWheelNorm.load(std::memory_order_relaxed);
-    data.adsr.enabled = m_adsrEnabled.load(std::memory_order_relaxed);
-    data.adsr.attackNorm = m_attackNorm.load(std::memory_order_relaxed);
-    data.adsr.decayNorm = m_decayNorm.load(std::memory_order_relaxed);
-    data.adsr.sustainNorm = m_sustainNorm.load(std::memory_order_relaxed);
-    data.adsr.releaseNorm = m_releaseNorm.load(std::memory_order_relaxed);
-    data.coarseTuneNorm = m_coarseTuneNorm.load(std::memory_order_relaxed);
-    data.fineTuneNorm = m_fineTuneNorm.load(std::memory_order_relaxed);
-    data.portamento.enabled = m_portaEnabled.load(std::memory_order_relaxed);
-    data.portamento.legato = m_portaLegato.load(std::memory_order_relaxed);
-    data.portamento.glideNorm = m_glideTimeNorm.load(std::memory_order_relaxed);
-    data.velocityCurve.p1x = m_velP1X.load(std::memory_order_relaxed);
-    data.velocityCurve.p1y = m_velP1Y.load(std::memory_order_relaxed);
-    data.velocityCurve.p2x = m_velP2X.load(std::memory_order_relaxed);
-    data.velocityCurve.p2y = m_velP2Y.load(std::memory_order_relaxed);
+    for (int ch = 0; ch < kNumParts; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        const PartAtomics& pa = m_parts[idx];
+        PartStateData& pd = data.parts[idx];
+
+        pd.volumeNorm = pa.volumeNorm.load(std::memory_order_relaxed);
+        pd.modWheelNorm = pa.modWheelNorm.load(std::memory_order_relaxed);
+        pd.adsr.enabled = pa.adsrEnabled.load(std::memory_order_relaxed);
+        pd.adsr.attackNorm = pa.attackNorm.load(std::memory_order_relaxed);
+        pd.adsr.decayNorm = pa.decayNorm.load(std::memory_order_relaxed);
+        pd.adsr.sustainNorm = pa.sustainNorm.load(std::memory_order_relaxed);
+        pd.adsr.releaseNorm = pa.releaseNorm.load(std::memory_order_relaxed);
+        pd.coarseTuneNorm = pa.coarseTuneNorm.load(std::memory_order_relaxed);
+        pd.fineTuneNorm = pa.fineTuneNorm.load(std::memory_order_relaxed);
+        pd.portamento.enabled = pa.portaEnabled.load(std::memory_order_relaxed);
+        pd.portamento.legato = pa.portaLegato.load(std::memory_order_relaxed);
+        pd.portamento.glideNorm = pa.glideTimeNorm.load(std::memory_order_relaxed);
+        pd.velocityCurve.p1x = pa.velP1X.load(std::memory_order_relaxed);
+        pd.velocityCurve.p1y = pa.velP1Y.load(std::memory_order_relaxed);
+        pd.velocityCurve.p2x = pa.velP2X.load(std::memory_order_relaxed);
+        pd.velocityCurve.p2y = pa.velP2Y.load(std::memory_order_relaxed);
+        pd.muted = pa.muted.load(std::memory_order_relaxed);
+        pd.soloed = pa.soloed.load(std::memory_order_relaxed);
+        pd.reverbSendNorm = pa.reverbSendNorm.load(std::memory_order_relaxed);
+        pd.chorusSendNorm = pa.chorusSendNorm.load(std::memory_order_relaxed);
+        pd.insertBus = pa.insertBus.load(std::memory_order_relaxed);
+    }
+
     {
         std::lock_guard<std::mutex> lock(m_stateMutex);
         data.sf2Path = m_sf2Path;
-        data.selectedPresetIndex = m_selectedPresetIndex;
-        data.selectedPresetBank = m_expectedPreset.bank;
-        data.selectedPresetProgram = m_expectedPreset.program;
-        data.selectedPresetName = m_expectedPreset.name;
-        data.sf2PresetCount = m_expectedPreset.sf2PresetCount;
-        data.sf2PresetHash = m_expectedPreset.sf2PresetHash;
+        data.sf2PresetCount = m_sf2PresetCount;
+        data.sf2PresetHash = m_sf2PresetHash;
+        for (int ch = 0; ch < kNumParts; ++ch) {
+            const size_t idx = static_cast<size_t>(ch);
+            data.parts[idx].selectedPresetIndex = m_selectedPresetIndices[idx];
+            data.parts[idx].selectedPresetBank = m_expectedPresets[idx].bank;
+            data.parts[idx].selectedPresetProgram = m_expectedPresets[idx].program;
+            data.parts[idx].selectedPresetName = m_expectedPresets[idx].name;
+        }
     }
     return data.writeToStream(state) ? kResultOk : kResultFalse;
 }
 
 tresult PLUGIN_API Processor::setBusArrangements(SpeakerArrangement* /*inputs*/, int32 numIns,
                                                  SpeakerArrangement* outputs, int32 numOuts) {
-    if (numIns == 0 && numOuts == 1 && outputs && outputs[0] == SpeakerArr::kStereo) {
+    if (numIns == 0 && outputs && (numOuts == 1 || numOuts == 3 || numOuts == 3 + kNumInsertBuses)) {
+        for (int32 i = 0; i < numOuts; ++i) {
+            if (outputs[i] != SpeakerArr::kStereo) return kResultFalse;
+        }
         return kResultTrue;
     }
     return kResultFalse;
 }
 
 tresult PLUGIN_API Processor::getBusArrangement(BusDirection dir, int32 index, SpeakerArrangement& arr) {
-    if (dir == kOutput && index == 0) {
+    if (dir == kOutput && index >= 0 && index < 3 + kNumInsertBuses) {
         arr = SpeakerArr::kStereo;
         return kResultOk;
     }
@@ -280,9 +357,10 @@ tresult PLUGIN_API Processor::setProcessing(TBool state) {
 
 void Processor::handleParameterChanges(IParameterChanges* paramChanges) {
     if (!paramChanges) return;
-    bool adsrChanged = false;
-    bool tuningChanged = false;
-    bool portaChanged = false;
+    std::array<bool, kNumParts> adsrChanged{};
+    std::array<bool, kNumParts> tuningChanged{};
+    std::array<bool, kNumParts> portaChanged{};
+
     const int32 count = paramChanges->getParameterCount();
     for (int32 i = 0; i < count; ++i) {
         IParamValueQueue* queue = paramChanges->getParameterData(i);
@@ -295,100 +373,132 @@ void Processor::handleParameterChanges(IParameterChanges* paramChanges) {
         if (queue->getPoint(numPoints - 1, offset, val) != kResultOk) continue;
         val = std::clamp(val, 0.0, 1.0);
 
-        switch (queue->getParameterId()) {
+        const ParamID pid = queue->getParameterId();
+        if (!isValidPartParamId(pid)) continue;
+        const int ch = paramChannel(pid);
+        const size_t idx = static_cast<size_t>(ch);
+        PartAtomics& pa = m_parts[idx];
+
+        switch (paramLocalId(pid)) {
             case kParamVolume:
-                m_volumeNorm.store(val, std::memory_order_relaxed);
-                m_synth.setVolumeGain(volumeNormToGain(val));
+                pa.volumeNorm.store(val, std::memory_order_relaxed);
+                m_synth.setPartVolumeGain(ch, volumeNormToGain(val));
                 break;
             case kParamPitchBend:
-                m_synth.setPitchWheel(-1, static_cast<int>(std::lround(val * 16383.0)));
+                m_synth.setPitchWheel(ch, static_cast<int>(std::lround(val * 16383.0)));
                 break;
             case kParamSustain:
-                m_synth.setSustain(-1, val >= 0.5);
+                m_synth.setSustain(ch, val >= 0.5);
                 break;
             case kParamModWheel:
-                m_modWheelNorm.store(val, std::memory_order_relaxed);
-                m_synth.setModWheel(-1, static_cast<float>(val));
+                pa.modWheelNorm.store(val, std::memory_order_relaxed);
+                m_synth.setModWheel(ch, static_cast<float>(val));
                 break;
             case kParamAdsrEnabled:
-                m_adsrEnabled.store(val >= 0.5, std::memory_order_relaxed);
-                adsrChanged = true;
+                pa.adsrEnabled.store(val >= 0.5, std::memory_order_relaxed);
+                adsrChanged[idx] = true;
                 break;
             case kParamAttack:
-                m_attackNorm.store(val, std::memory_order_relaxed);
-                adsrChanged = true;
+                pa.attackNorm.store(val, std::memory_order_relaxed);
+                adsrChanged[idx] = true;
                 break;
             case kParamDecay:
-                m_decayNorm.store(val, std::memory_order_relaxed);
-                adsrChanged = true;
+                pa.decayNorm.store(val, std::memory_order_relaxed);
+                adsrChanged[idx] = true;
                 break;
             case kParamSustainLevel:
-                m_sustainNorm.store(val, std::memory_order_relaxed);
-                adsrChanged = true;
+                pa.sustainNorm.store(val, std::memory_order_relaxed);
+                adsrChanged[idx] = true;
                 break;
             case kParamRelease:
-                m_releaseNorm.store(val, std::memory_order_relaxed);
-                adsrChanged = true;
+                pa.releaseNorm.store(val, std::memory_order_relaxed);
+                adsrChanged[idx] = true;
                 break;
             case kParamCoarseTune:
-                m_coarseTuneNorm.store(val, std::memory_order_relaxed);
-                tuningChanged = true;
+                pa.coarseTuneNorm.store(val, std::memory_order_relaxed);
+                tuningChanged[idx] = true;
                 break;
             case kParamFineTune:
-                m_fineTuneNorm.store(val, std::memory_order_relaxed);
-                tuningChanged = true;
+                pa.fineTuneNorm.store(val, std::memory_order_relaxed);
+                tuningChanged[idx] = true;
                 break;
             case kParamPortamentoEnabled:
-                m_portaEnabled.store(val >= 0.5, std::memory_order_relaxed);
-                portaChanged = true;
+                pa.portaEnabled.store(val >= 0.5, std::memory_order_relaxed);
+                portaChanged[idx] = true;
                 break;
             case kParamPortamentoMode:
-                m_portaLegato.store(val >= 0.5, std::memory_order_relaxed);
-                portaChanged = true;
+                pa.portaLegato.store(val >= 0.5, std::memory_order_relaxed);
+                portaChanged[idx] = true;
                 break;
             case kParamGlideTime:
-                m_glideTimeNorm.store(val, std::memory_order_relaxed);
-                portaChanged = true;
+                pa.glideTimeNorm.store(val, std::memory_order_relaxed);
+                portaChanged[idx] = true;
                 break;
             case kParamVelP1X:
-                m_velP1X.store(val, std::memory_order_relaxed);
+                pa.velP1X.store(val, std::memory_order_relaxed);
                 break;
             case kParamVelP1Y:
-                m_velP1Y.store(val, std::memory_order_relaxed);
+                pa.velP1Y.store(val, std::memory_order_relaxed);
                 break;
             case kParamVelP2X:
-                m_velP2X.store(val, std::memory_order_relaxed);
+                pa.velP2X.store(val, std::memory_order_relaxed);
                 break;
             case kParamVelP2Y:
-                m_velP2Y.store(val, std::memory_order_relaxed);
+                pa.velP2Y.store(val, std::memory_order_relaxed);
                 break;
+            case kParamMute:
+                pa.muted.store(val >= 0.5, std::memory_order_relaxed);
+                m_synth.setPartMute(ch, val >= 0.5);
+                break;
+            case kParamSolo:
+                pa.soloed.store(val >= 0.5, std::memory_order_relaxed);
+                m_synth.setPartSolo(ch, val >= 0.5);
+                break;
+            case kParamReverbSend:
+                pa.reverbSendNorm.store(val, std::memory_order_relaxed);
+                m_synth.setPartReverbSend(ch, static_cast<float>(val));
+                break;
+            case kParamChorusSend:
+                pa.chorusSendNorm.store(val, std::memory_order_relaxed);
+                m_synth.setPartChorusSend(ch, static_cast<float>(val));
+                break;
+            case kParamInsertBus: {
+                const int bus = insertBusFromNorm(val);
+                pa.insertBus.store(bus, std::memory_order_relaxed);
+                m_synth.setPartInsertBus(ch, bus);
+                break;
+            }
             default:
                 break;
         }
     }
 
-    if (adsrChanged) {
-        AdsrSettings adsr;
-        adsr.enabled = m_adsrEnabled.load(std::memory_order_relaxed);
-        adsr.attackNorm = m_attackNorm.load(std::memory_order_relaxed);
-        adsr.decayNorm = m_decayNorm.load(std::memory_order_relaxed);
-        adsr.sustainNorm = m_sustainNorm.load(std::memory_order_relaxed);
-        adsr.releaseNorm = m_releaseNorm.load(std::memory_order_relaxed);
-        m_synth.setAdsrSettings(adsr);
-    }
+    for (int ch = 0; ch < kNumParts; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        const PartAtomics& pa = m_parts[idx];
+        if (adsrChanged[idx]) {
+            AdsrSettings adsr;
+            adsr.enabled = pa.adsrEnabled.load(std::memory_order_relaxed);
+            adsr.attackNorm = pa.attackNorm.load(std::memory_order_relaxed);
+            adsr.decayNorm = pa.decayNorm.load(std::memory_order_relaxed);
+            adsr.sustainNorm = pa.sustainNorm.load(std::memory_order_relaxed);
+            adsr.releaseNorm = pa.releaseNorm.load(std::memory_order_relaxed);
+            m_synth.setAdsrSettings(ch, adsr);
+        }
 
-    if (tuningChanged) {
-        m_synth.setTuning(-1, tuningSemitonesTotal(
-            m_coarseTuneNorm.load(std::memory_order_relaxed),
-            m_fineTuneNorm.load(std::memory_order_relaxed)));
-    }
+        if (tuningChanged[idx]) {
+            m_synth.setTuning(ch, tuningSemitonesTotal(
+                pa.coarseTuneNorm.load(std::memory_order_relaxed),
+                pa.fineTuneNorm.load(std::memory_order_relaxed)));
+        }
 
-    if (portaChanged) {
-        PortamentoSettings porta;
-        porta.enabled = m_portaEnabled.load(std::memory_order_relaxed);
-        porta.legato = m_portaLegato.load(std::memory_order_relaxed);
-        porta.glideNorm = m_glideTimeNorm.load(std::memory_order_relaxed);
-        m_synth.setPortamentoSettings(porta);
+        if (portaChanged[idx]) {
+            PortamentoSettings porta;
+            porta.enabled = pa.portaEnabled.load(std::memory_order_relaxed);
+            porta.legato = pa.portaLegato.load(std::memory_order_relaxed);
+            porta.glideNorm = pa.glideTimeNorm.load(std::memory_order_relaxed);
+            m_synth.setPortamentoSettings(ch, porta);
+        }
     }
 }
 
@@ -408,12 +518,71 @@ tresult PLUGIN_API Processor::process(ProcessData& data) {
     float* outL = outBus.channelBuffers32[0];
     float* outR = outBus.channelBuffers32[1];
 
-    if (!m_audioOutActive) {
-        std::memset(outL, 0, static_cast<size_t>(data.numSamples) * sizeof(float));
-        std::memset(outR, 0, static_cast<size_t>(data.numSamples) * sizeof(float));
-        outBus.silenceFlags = 0x3;
-        return kResultOk;
+    float* revL = nullptr;
+    float* revR = nullptr;
+    if (m_reverbOutActive && data.numOutputs >= 2) {
+        AudioBusBuffers& revBus = data.outputs[1];
+        if (revBus.numChannels >= 2 && revBus.channelBuffers32 &&
+            revBus.channelBuffers32[0] && revBus.channelBuffers32[1]) {
+            revL = revBus.channelBuffers32[0];
+            revR = revBus.channelBuffers32[1];
+            revBus.silenceFlags = 0;
+        }
     }
+
+    float* choL = nullptr;
+    float* choR = nullptr;
+    if (m_chorusOutActive && data.numOutputs >= 3) {
+        AudioBusBuffers& choBus = data.outputs[2];
+        if (choBus.numChannels >= 2 && choBus.channelBuffers32 &&
+            choBus.channelBuffers32[0] && choBus.channelBuffers32[1]) {
+            choL = choBus.channelBuffers32[0];
+            choR = choBus.channelBuffers32[1];
+            choBus.silenceFlags = 0;
+        }
+    }
+
+    std::array<float*, kNumInsertBuses> insL{};
+    std::array<float*, kNumInsertBuses> insR{};
+    for (int b = 0; b < kNumInsertBuses; ++b) {
+        const int busIdx = 3 + b;
+        if (m_insertOutActive[static_cast<size_t>(b)] && data.numOutputs > busIdx) {
+            AudioBusBuffers& insBus = data.outputs[busIdx];
+            if (insBus.numChannels >= 2 && insBus.channelBuffers32 &&
+                insBus.channelBuffers32[0] && insBus.channelBuffers32[1]) {
+                insL[static_cast<size_t>(b)] = insBus.channelBuffers32[0];
+                insR[static_cast<size_t>(b)] = insBus.channelBuffers32[1];
+                insBus.silenceFlags = 0;
+            }
+        }
+    }
+
+    if (!m_audioOutActive) {
+        const size_t bytes = static_cast<size_t>(data.numSamples) * sizeof(float);
+        std::memset(outL, 0, bytes);
+        std::memset(outR, 0, bytes);
+        outBus.silenceFlags = 0x3;
+    }
+
+    auto renderBlock = [&](int start, int count) {
+        std::array<float*, kNumInsertBuses> blkInsL{};
+        std::array<float*, kNumInsertBuses> blkInsR{};
+        for (int b = 0; b < kNumInsertBuses; ++b) {
+            const size_t idx = static_cast<size_t>(b);
+            blkInsL[idx] = insL[idx] ? (insL[idx] + start) : nullptr;
+            blkInsR[idx] = insR[idx] ? (insR[idx] + start) : nullptr;
+        }
+        m_synth.render(
+            m_audioOutActive ? (outL + start) : nullptr,
+            m_audioOutActive ? (outR + start) : nullptr,
+            revL ? (revL + start) : nullptr,
+            revR ? (revR + start) : nullptr,
+            choL ? (choL + start) : nullptr,
+            choR ? (choR + start) : nullptr,
+            blkInsL.data(),
+            blkInsR.data(),
+            count);
+    };
 
     int32 currentSample = 0;
     IEventList* events = (m_eventInActive ? data.inputEvents : nullptr);
@@ -428,32 +597,37 @@ tresult PLUGIN_API Processor::process(ProcessData& data) {
         if (offset > data.numSamples) offset = data.numSamples;
 
         if (offset > currentSample) {
-            m_synth.render(outL + currentSample, outR + currentSample, offset - currentSample);
+            renderBlock(currentSample, offset - currentSample);
             currentSample = offset;
         }
 
         if (e.type == Event::kNoteOnEvent) {
+            const int ch = std::clamp<int>(e.noteOn.channel, 0, kNumParts - 1);
             float vel = e.noteOn.velocity;
             if (vel > 0.0f) {
+                const PartAtomics& pa = m_parts[static_cast<size_t>(ch)];
                 VelocityCurve curve{
-                    m_velP1X.load(std::memory_order_relaxed),
-                    m_velP1Y.load(std::memory_order_relaxed),
-                    m_velP2X.load(std::memory_order_relaxed),
-                    m_velP2Y.load(std::memory_order_relaxed)
+                    pa.velP1X.load(std::memory_order_relaxed),
+                    pa.velP1Y.load(std::memory_order_relaxed),
+                    pa.velP2X.load(std::memory_order_relaxed),
+                    pa.velP2Y.load(std::memory_order_relaxed)
                 };
                 vel = curve.evaluate(vel);
             }
-            m_synth.noteOn(e.noteOn.channel, e.noteOn.pitch, vel);
+            m_synth.noteOn(ch, e.noteOn.pitch, vel);
         } else if (e.type == Event::kNoteOffEvent) {
-            m_synth.noteOff(e.noteOff.channel, e.noteOff.pitch);
+            const int ch = std::clamp<int>(e.noteOff.channel, 0, kNumParts - 1);
+            m_synth.noteOff(ch, e.noteOff.pitch);
         }
     }
 
     if (currentSample < data.numSamples) {
-        m_synth.render(outL + currentSample, outR + currentSample, data.numSamples - currentSample);
+        renderBlock(currentSample, data.numSamples - currentSample);
     }
 
-    outBus.silenceFlags = 0;
+    if (m_audioOutActive) {
+        outBus.silenceFlags = 0;
+    }
     return kResultOk;
 }
 
@@ -499,21 +673,21 @@ tresult PLUGIN_API Processor::notify(IMessage* message) {
         }
         const Sf2Status prevStatus = m_synth.getStatus();
         const bool wasMissing = !prevStatus.loaded && !prevStatus.path.empty();
-        ExpectedPresetInfo expected;
-        int32_t targetPreset = 0;
+        std::array<ExpectedPresetInfo, kNumParts> expected;
+        std::array<int32_t, kNumParts> targetPresets{};
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
             m_sf2Path = newPath;
             if (wasMissing) {
-                expected = m_expectedPreset;
-                expected.active = true;
-                targetPreset = m_selectedPresetIndex;
+                expected = m_expectedPresets;
+                for (auto& e : expected) e.active = true;
+                targetPresets = m_selectedPresetIndices;
             } else {
-                m_selectedPresetIndex = 0;
-                m_expectedPreset = ExpectedPresetInfo{};
+                m_selectedPresetIndices.fill(0);
+                m_expectedPresets = {};
             }
         }
-        m_synth.requestLoadAsync(newPath, targetPreset, expected);
+        m_synth.requestLoadAsync(newPath, targetPresets, expected);
         return kResultOk;
     }
 
@@ -522,11 +696,14 @@ tresult PLUGIN_API Processor::notify(IMessage* message) {
         if (!attrs) return kResultFalse;
         int64 presetIdx = 0;
         if (attrs->getInt(kAttrPresetIndex, presetIdx) != kResultOk) return kResultFalse;
+        int64 channelVal = 0;
+        attrs->getInt(kAttrChannel, channelVal);
+        const int ch = std::clamp<int>(static_cast<int>(channelVal), 0, kNumParts - 1);
         {
             std::lock_guard<std::mutex> lock(m_stateMutex);
-            m_selectedPresetIndex = static_cast<int32_t>(std::max<int64>(0, presetIdx));
+            m_selectedPresetIndices[static_cast<size_t>(ch)] = static_cast<int32_t>(std::max<int64>(0, presetIdx));
         }
-        m_synth.setSelectedPreset(static_cast<int>(presetIdx));
+        m_synth.setSelectedPreset(ch, static_cast<int>(presetIdx));
         return kResultOk;
     }
 
@@ -548,23 +725,19 @@ void Processor::sendStatusToController(const Sf2Status& status) {
     if (IAttributeList* attrs = msg->getAttributes()) {
         attrs->setInt(kAttrLoaded, status.loaded ? 1 : 0);
         attrs->setInt(kAttrPresetCount, status.presetCount);
-        attrs->setInt(kAttrPresetIndex, status.selectedPresetIndex);
         if (!status.path.empty()) {
             attrs->setBinary(kAttrPath, status.path.data(), static_cast<uint32>(status.path.size()));
-        }
-        if (!status.firstPresetName.empty()) {
-            attrs->setBinary(kAttrFirstPreset, status.firstPresetName.data(),
-                             static_cast<uint32>(status.firstPresetName.size()));
         }
         if (!status.presets.empty()) {
             const std::vector<uint8_t> blob = serializePresetList(status.presets);
             attrs->setBinary(kAttrPresetBlob, blob.data(), static_cast<uint32>(blob.size()));
         }
+        const std::vector<uint8_t> partPresetsBlob = serializePartPresets(status.selectedPresetIndices);
+        attrs->setBinary(kAttrPartPresetsBlob, partPresetsBlob.data(), static_cast<uint32>(partPresetsBlob.size()));
+        const std::vector<uint8_t> partWarningsBlob = serializePartWarnings(status.warnings);
+        attrs->setBinary(kAttrPartWarningsBlob, partWarningsBlob.data(), static_cast<uint32>(partWarningsBlob.size()));
         if (!status.error.empty()) {
             attrs->setBinary(kAttrError, status.error.data(), static_cast<uint32>(status.error.size()));
-        }
-        if (!status.warning.empty()) {
-            attrs->setBinary(kAttrWarning, status.warning.data(), static_cast<uint32>(status.warning.size()));
         }
     }
 

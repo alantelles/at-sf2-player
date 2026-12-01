@@ -315,9 +315,14 @@ public:
             if (auto* attrs = message->getAttributes()) {
                 attrs->getInt(kAttrLoaded, loaded);
                 attrs->getInt(kAttrPresetCount, presets);
-                attrs->getInt(kAttrPresetIndex, presetIdx);
                 const void* raw = nullptr;
                 uint32 size = 0;
+                if (attrs->getBinary(kAttrPartPresetsBlob, raw, size) == kResultOk && raw && size > 0) {
+                    const auto arr = deserializePartPresets(raw, size);
+                    presetIdx = arr[0];
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    m_partPresets = arr;
+                }
                 if (attrs->getBinary(kAttrPresetBlob, raw, size) == kResultOk && raw && size > 0) {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_presets = deserializePresetList(raw, size);
@@ -329,8 +334,9 @@ public:
                     if (attrs->getBinary(kAttrError, raw, size) == kResultOk && raw && size > 0) {
                         m_error.assign(static_cast<const char*>(raw), size);
                     }
-                    if (attrs->getBinary(kAttrWarning, raw, size) == kResultOk && raw && size > 0) {
-                        m_warning.assign(static_cast<const char*>(raw), size);
+                    if (attrs->getBinary(kAttrPartWarningsBlob, raw, size) == kResultOk && raw && size > 0) {
+                        m_partWarnings = deserializePartWarnings(raw, size);
+                        m_warning = m_partWarnings[0];
                     }
                 }
             }
@@ -359,6 +365,11 @@ public:
         return m_warning;
     }
 
+    std::array<int32_t, kNumParts> partPresets() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_partPresets;
+    }
+
     std::atomic<bool> m_loaded{false};
     std::atomic<int> m_presetCount{0};
     std::atomic<int> m_selectedPreset{0};
@@ -368,6 +379,8 @@ private:
     IConnectionPoint* m_target = nullptr;
     mutable std::mutex m_mutex;
     std::vector<PresetEntry> m_presets;
+    std::array<int32_t, kNumParts> m_partPresets{};
+    std::array<std::string, kNumParts> m_partWarnings;
     std::string m_error;
     std::string m_warning;
 };
@@ -413,26 +426,33 @@ int main() {
     assert(factory->createInstance(ctrlUid, IEditController::iid, reinterpret_cast<void**>(&ctrl)) == kResultOk);
     assert(ctrl->initialize(hostApp) == kResultOk);
 
-    // Verify all 18 parameters & MIDI mapping (Volume CC7, ModWheel CC1, Porta CC65/CC5, PitchBend, Sustain)
-    assert(ctrl->getParameterCount() == 18);
-    assert(std::abs(ctrl->getParamNormalized(kParamAdsrEnabled) - 1.0) < 1e-6);
+    // Verify all 368 parameters (16 parts x 23) & per-channel MIDI mapping
+    assert(ctrl->getParameterCount() == kNumParts * kParamsPerPart);
+    assert(std::abs(ctrl->getParamNormalized(makePartParamId(0, kParamAdsrEnabled)) - 0.0) < 1e-6);
+    assert(std::abs(ctrl->getParamNormalized(makePartParamId(15, kParamAdsrEnabled)) - 0.0) < 1e-6);
     IMidiMapping* midiMap = nullptr;
     assert(ctrl->queryInterface(IMidiMapping::iid, reinterpret_cast<void**>(&midiMap)) == kResultOk);
     ParamID mappedId = 999;
     assert(midiMap->getMidiControllerAssignment(0, 0, kCtrlVolume, mappedId) == kResultTrue);
-    assert(mappedId == kParamVolume);
+    assert(mappedId == makePartParamId(0, kParamVolume));
+    assert(midiMap->getMidiControllerAssignment(0, 3, kCtrlVolume, mappedId) == kResultTrue);
+    assert(mappedId == makePartParamId(3, kParamVolume));
     assert(midiMap->getMidiControllerAssignment(0, 0, kCtrlModWheel, mappedId) == kResultTrue);
-    assert(mappedId == kParamModWheel);
+    assert(mappedId == makePartParamId(0, kParamModWheel));
     assert(midiMap->getMidiControllerAssignment(0, 0, kPitchBend, mappedId) == kResultTrue);
-    assert(mappedId == kParamPitchBend);
+    assert(mappedId == makePartParamId(0, kParamPitchBend));
     assert(midiMap->getMidiControllerAssignment(0, 0, kCtrlSustainOnOff, mappedId) == kResultTrue);
-    assert(mappedId == kParamSustain);
+    assert(mappedId == makePartParamId(0, kParamSustain));
     assert(midiMap->getMidiControllerAssignment(0, 0, kCtrlPortaOnOff, mappedId) == kResultTrue);
-    assert(mappedId == kParamPortamentoEnabled);
+    assert(mappedId == makePartParamId(0, kParamPortamentoEnabled));
     assert(midiMap->getMidiControllerAssignment(0, 0, kCtrlPortaTime, mappedId) == kResultTrue);
-    assert(mappedId == kParamGlideTime);
+    assert(mappedId == makePartParamId(0, kParamGlideTime));
+    assert(midiMap->getMidiControllerAssignment(0, 2, kCtrlEff1Depth, mappedId) == kResultTrue);
+    assert(mappedId == makePartParamId(2, kParamReverbSend));
+    assert(midiMap->getMidiControllerAssignment(0, 2, kCtrlEff3Depth, mappedId) == kResultTrue);
+    assert(mappedId == makePartParamId(2, kParamChorusSend));
     midiMap->release();
-    std::cout << "[PASS] Parameters (14), ADSR default ON, and MIDI mappings verified\n";
+    std::cout << "[PASS] Parameters (368), ADSR default OFF, and per-channel MIDI mappings verified\n";
 
     // Check X11 view metadata
     IPlugView* view = ctrl->createView(ViewType::kEditor);
@@ -440,7 +460,7 @@ int main() {
     assert(view->isPlatformTypeSupported(kPlatformTypeX11EmbedWindowID) == kResultTrue);
     ViewRect rect{};
     assert(view->getSize(&rect) == kResultOk);
-    assert(rect.getWidth() == 700 && rect.getHeight() == 478);
+    assert(rect.getWidth() == 990 && rect.getHeight() == 506);
     assert(view->canResize() == kResultFalse);
     view->release();
 
@@ -453,13 +473,19 @@ int main() {
     assert(procConn->connect(relay) == kResultOk);
     assert(ctrlConn->connect(procConn) == kResultOk);
 
-    // Configure audio processing
+    // Configure audio processing (7 stereo output buses: Main, Reverb, Chorus, Insert 1..4)
     IAudioProcessor* audio = nullptr;
     assert(comp->queryInterface(IAudioProcessor::iid, reinterpret_cast<void**>(&audio)) == kResultOk);
-    SpeakerArrangement stereo = SpeakerArr::kStereo;
-    assert(audio->setBusArrangements(nullptr, 0, &stereo, 1) == kResultTrue);
+    assert(comp->getBusCount(kAudio, kOutput) == 7);
+    SpeakerArrangement stereoOuts[7] = {
+        SpeakerArr::kStereo, SpeakerArr::kStereo, SpeakerArr::kStereo,
+        SpeakerArr::kStereo, SpeakerArr::kStereo, SpeakerArr::kStereo, SpeakerArr::kStereo
+    };
+    assert(audio->setBusArrangements(nullptr, 0, stereoOuts, 7) == kResultTrue);
     assert(audio->canProcessSampleSize(kSample32) == kResultTrue);
-    assert(comp->activateBus(kAudio, kOutput, 0, 1) == kResultOk);
+    for (int b = 0; b < 7; ++b) {
+        assert(comp->activateBus(kAudio, kOutput, b, 1) == kResultOk);
+    }
     assert(comp->activateBus(kEvent, kInput, 0, 1) == kResultOk);
 
     ProcessSetup setup{};
@@ -488,22 +514,50 @@ int main() {
     assert(relay->presets().size() == 136);
     std::cout << "[PASS] Loaded " << sf2Path << " with " << relay->presets().size() << " presets\n";
 
-    // Select Preset #19 (Church Organ) via IMessage
+    // Select Preset #19 (Church Organ) on Ch 0 and Preset #40 (Violin) on Ch 3 via IMessage
     auto* presetMsg = allocateMessage(hostApp);
     assert(presetMsg);
     presetMsg->setMessageID(kMsgSelectPreset);
+    presetMsg->getAttributes()->setInt(kAttrChannel, 0);
     presetMsg->getAttributes()->setInt(kAttrPresetIndex, 19);
     assert(procConn->notify(presetMsg) == kResultOk);
     presetMsg->release();
     assert(relay->m_selectedPreset.load() == 19);
-    std::cout << "[PASS] Preset switched to #19 (" << relay->presets()[19].name << ")\n";
 
-    // Render with Modulation Wheel = 1.0 and ADSR enabled with long Release
+    auto* presetMsg3 = allocateMessage(hostApp);
+    assert(presetMsg3);
+    presetMsg3->setMessageID(kMsgSelectPreset);
+    presetMsg3->getAttributes()->setInt(kAttrChannel, 3);
+    presetMsg3->getAttributes()->setInt(kAttrPresetIndex, 40);
+    assert(procConn->notify(presetMsg3) == kResultOk);
+    presetMsg3->release();
+    assert(relay->partPresets()[3] == 40);
+    std::cout << "[PASS] Per-part presets switched: Ch0=#19 (" << relay->presets()[19].name
+              << "), Ch3=#40 (" << relay->presets()[40].name << ")\n";
+
+    // Render with Modulation Wheel = 1.0, ADSR enabled, and Reverb/Chorus aux sends
     std::vector<float> outL(512, 0.0f), outR(512, 0.0f);
+    std::vector<float> revL(512, 0.0f), revR(512, 0.0f);
+    std::vector<float> choL(512, 0.0f), choR(512, 0.0f);
+    std::vector<float> ins1L(512, 0.0f), ins1R(512, 0.0f);
+    std::vector<float> ins2L(512, 0.0f), ins2R(512, 0.0f);
+    std::vector<float> ins3L(512, 0.0f), ins3R(512, 0.0f);
+    std::vector<float> ins4L(512, 0.0f), ins4R(512, 0.0f);
     float* outPtrs[2] = {outL.data(), outR.data()};
-    AudioBusBuffers outBus{};
-    outBus.numChannels = 2;
-    outBus.channelBuffers32 = outPtrs;
+    float* revPtrs[2] = {revL.data(), revR.data()};
+    float* choPtrs[2] = {choL.data(), choR.data()};
+    float* ins1Ptrs[2] = {ins1L.data(), ins1R.data()};
+    float* ins2Ptrs[2] = {ins2L.data(), ins2R.data()};
+    float* ins3Ptrs[2] = {ins3L.data(), ins3R.data()};
+    float* ins4Ptrs[2] = {ins4L.data(), ins4R.data()};
+    AudioBusBuffers outBuses[7]{};
+    outBuses[0].numChannels = 2; outBuses[0].channelBuffers32 = outPtrs;
+    outBuses[1].numChannels = 2; outBuses[1].channelBuffers32 = revPtrs;
+    outBuses[2].numChannels = 2; outBuses[2].channelBuffers32 = choPtrs;
+    outBuses[3].numChannels = 2; outBuses[3].channelBuffers32 = ins1Ptrs;
+    outBuses[4].numChannels = 2; outBuses[4].channelBuffers32 = ins2Ptrs;
+    outBuses[5].numChannels = 2; outBuses[5].channelBuffers32 = ins3Ptrs;
+    outBuses[6].numChannels = 2; outBuses[6].channelBuffers32 = ins4Ptrs;
 
     auto* events = new MockEventList();
     Event noteOn{};
@@ -532,13 +586,15 @@ int main() {
     paramChanges->addSinglePoint(kParamVelP1Y, 1.0);
     paramChanges->addSinglePoint(kParamVelP2X, 1.0);
     paramChanges->addSinglePoint(kParamVelP2Y, 1.0); // Fixed 127 velocity curve
+    paramChanges->addSinglePoint(kParamReverbSend, 0.6);
+    paramChanges->addSinglePoint(kParamChorusSend, 0.3);
 
     ProcessData pdata{};
     pdata.processMode = kRealtime;
     pdata.symbolicSampleSize = kSample32;
     pdata.numSamples = 512;
-    pdata.numOutputs = 1;
-    pdata.outputs = &outBus;
+    pdata.numOutputs = 7;
+    pdata.outputs = outBuses;
     pdata.inputEvents = events;
     pdata.inputParameterChanges = paramChanges;
 
@@ -550,8 +606,12 @@ int main() {
         assert(audio->process(pdata) == kResultOk);
     }
     const float rmsModOn = computeRms(outL);
+    const float rmsRev = computeRms(revL);
+    const float rmsCho = computeRms(choL);
     assert(rmsModOn > 0.005f && std::isfinite(rmsModOn));
-    std::cout << "[PASS] Organ + ModWheel + ADSR rendered, RMS=" << rmsModOn << "\n";
+    assert(rmsRev > 0.002f && rmsCho > 0.001f && rmsRev > rmsCho);
+    std::cout << "[PASS] Organ + ModWheel + ADSR + Aux Sends rendered, MainRMS=" << rmsModOn
+              << " RevRMS=" << rmsRev << " ChoRMS=" << rmsCho << "\n";
 
     // Test Legato glide to E4 (64) while C4 (60) is still held
     Event legatoOn = noteOn;
@@ -599,6 +659,28 @@ int main() {
     assert(rmsTail > 0.002f && "Expected audible ADSR release tail after NoteOff");
     std::cout << "[PASS] ADSR release tail verified, RMS=" << rmsTail << "\n";
 
+    // Test Pre-Volume Insert 1 on Ch 3 with Volume = 0.25 (Main Out should remain silent, Insert 1 at unity)
+    paramChanges->addSinglePoint(makePartParamId(3, kParamVolume), 0.25);
+    paramChanges->addSinglePoint(makePartParamId(3, kParamInsertBus), insertBusToNorm(1));
+    Event insNote{};
+    insNote.busIndex = 0;
+    insNote.sampleOffset = 0;
+    insNote.type = Event::kNoteOnEvent;
+    insNote.noteOn.channel = 3;
+    insNote.noteOn.pitch = 64;
+    insNote.noteOn.velocity = 0.9f;
+    insNote.noteOn.noteId = 99;
+    events->addEvent(insNote);
+    assert(audio->process(pdata) == kResultOk);
+    events->clear();
+    paramChanges->clear();
+    for (int block = 0; block < 4; ++block) {
+        assert(audio->process(pdata) == kResultOk);
+    }
+    const float rmsIns1 = computeRms(ins1L);
+    assert(rmsIns1 > 0.01f && std::isfinite(rmsIns1));
+    std::cout << "[PASS] Pre-volume Insert 1 rendered on Ch 3, Ins1RMS=" << rmsIns1 << "\n";
+
     // Save state and restore into fresh Processor & Controller
     auto* stream = new MemoryStream();
     assert(comp->getState(stream) == kResultOk);
@@ -634,6 +716,9 @@ int main() {
     assert(std::abs(ctrl2->getParamNormalized(kParamVelP1Y) - 1.0) < 1e-6);
     assert(std::abs(ctrl2->getParamNormalized(kParamVelP2X) - 1.0) < 1e-6);
     assert(std::abs(ctrl2->getParamNormalized(kParamVelP2Y) - 1.0) < 1e-6);
+    assert(std::abs(ctrl2->getParamNormalized(kParamReverbSend) - 0.6) < 1e-6);
+    assert(std::abs(ctrl2->getParamNormalized(kParamChorusSend) - 0.3) < 1e-6);
+    assert(insertBusFromNorm(ctrl2->getParamNormalized(makePartParamId(3, kParamInsertBus))) == 1);
 
     // Also verify VelocityCurve math directly (Linear, Soft, Hard, Fixed)
     VelocityCurve linCurve{0.33, 0.33, 0.67, 0.67};
@@ -651,15 +736,16 @@ int main() {
     }
     assert(relay2->m_loaded.load());
     assert(relay2->m_selectedPreset.load() == 19);
-    std::cout << "[PASS] State save/restore (preset=19, modWheel, tuning, portamento, ADSR) verified\n";
+    assert(relay2->partPresets()[3] == 40);
+    std::cout << "[PASS] State save/restore (preset=19, ch3=40, modWheel, tuning, portamento, ADSR) verified\n";
 
     // Verify missing SF2 relocation restores previous preset when same SF2, and warns when not found
     {
         stream->rewind();
         PluginStateData missingState;
         assert(missingState.readFromStream(stream));
-        assert(missingState.selectedPresetIndex == 19);
-        assert(!missingState.selectedPresetName.empty());
+        assert(missingState.parts[0].selectedPresetIndex == 19);
+        assert(!missingState.parts[0].selectedPresetName.empty());
         assert(missingState.sf2PresetHash != 0);
         missingState.sf2Path = "/nonexistent/path/TimGM6mb.sf2";
 
@@ -708,10 +794,10 @@ int main() {
 
         // Test unresolvable previous patch -> falls back to 0 and emits warning with bank, patch, name
         PluginStateData mismatchState = missingState;
-        mismatchState.selectedPresetIndex = 5;
-        mismatchState.selectedPresetBank = 99;
-        mismatchState.selectedPresetProgram = 99;
-        mismatchState.selectedPresetName = "MissingSynth";
+        mismatchState.parts[0].selectedPresetIndex = 5;
+        mismatchState.parts[0].selectedPresetBank = 99;
+        mismatchState.parts[0].selectedPresetProgram = 99;
+        mismatchState.parts[0].selectedPresetName = "MissingSynth";
         mismatchState.sf2PresetHash = 12345ULL;
         auto* mismatchStream = new MemoryStream();
         assert(mismatchState.writeToStream(mismatchStream));

@@ -7,6 +7,7 @@
 #include "pluginterfaces/vst/ivsthostapplication.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 
+#include <array>
 #include <mutex>
 #include <string>
 
@@ -71,12 +72,38 @@ public:
     void setParamFromView(Steinberg::Vst::ParamID id, double valueNormalized);
     void endParamEdit(Steinberg::Vst::ParamID id);
     void requestLoadSf2(const std::string& path);
-    void requestSelectPreset(int presetIndex);
+    void requestSelectPreset(int channel, int presetIndex);
 
     Sf2Status getUiStatus() const;
     void detachView(X11View* view);
 
 private:
+    struct PartParams {
+        double volumeNorm = kDefaultVolumeNorm;
+        double pitchBendNorm = kDefaultPitchBendNorm;
+        double sustainNorm = kDefaultSustainNorm;
+        double modWheelNorm = kDefaultModWheelNorm;
+        double adsrEnabledNorm = kDefaultAdsrEnabledNorm;
+        double attackNorm = kDefaultAttackNorm;
+        double decayNorm = kDefaultDecayNorm;
+        double sustainLevelNorm = kDefaultSustainLevelNorm;
+        double releaseNorm = kDefaultReleaseNorm;
+        double coarseTuneNorm = kDefaultCoarseTuneNorm;
+        double fineTuneNorm = kDefaultFineTuneNorm;
+        double portaEnabledNorm = kDefaultPortamentoEnabledNorm;
+        double portaModeNorm = kDefaultPortamentoModeNorm;
+        double glideTimeNorm = kDefaultGlideTimeNorm;
+        double velP1X = kDefaultVelP1X;
+        double velP1Y = kDefaultVelP1Y;
+        double velP2X = kDefaultVelP2X;
+        double velP2Y = kDefaultVelP2Y;
+        double muteNorm = kDefaultMuteNorm;
+        double soloNorm = kDefaultSoloNorm;
+        double reverbSendNorm = kDefaultReverbSendNorm;
+        double chorusSendNorm = kDefaultChorusSendNorm;
+        double insertBusNorm = kDefaultInsertBusNorm;
+    };
+
     void notifyView();
     void markHostDirty();
 
@@ -85,24 +112,7 @@ private:
     Steinberg::Vst::IConnectionPoint* m_peer = nullptr;
 
     mutable std::mutex m_mutex;
-    double m_volumeNorm = kDefaultVolumeNorm;
-    double m_pitchBendNorm = kDefaultPitchBendNorm;
-    double m_sustainNorm = kDefaultSustainNorm;
-    double m_modWheelNorm = kDefaultModWheelNorm;
-    double m_adsrEnabledNorm = kDefaultAdsrEnabledNorm;
-    double m_attackNorm = kDefaultAttackNorm;
-    double m_decayNorm = kDefaultDecayNorm;
-    double m_sustainLevelNorm = kDefaultSustainLevelNorm;
-    double m_releaseNorm = kDefaultReleaseNorm;
-    double m_coarseTuneNorm = kDefaultCoarseTuneNorm;
-    double m_fineTuneNorm = kDefaultFineTuneNorm;
-    double m_portaEnabledNorm = kDefaultPortamentoEnabledNorm;
-    double m_portaModeNorm = kDefaultPortamentoModeNorm;
-    double m_glideTimeNorm = kDefaultGlideTimeNorm;
-    double m_velP1X = kDefaultVelP1X;
-    double m_velP1Y = kDefaultVelP1Y;
-    double m_velP2X = kDefaultVelP2X;
-    double m_velP2Y = kDefaultVelP2Y;
+    std::array<PartParams, kNumParts> m_parts;
 
     Sf2Status m_status;
     X11View* m_activeView = nullptr;
